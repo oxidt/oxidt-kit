@@ -38,6 +38,20 @@ where
     F: Fn(HeaderMap) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = Result<Principal, AuthError>> + Send + 'static,
 {
+    router_at("/mcp", agent, config, authenticate)
+}
+
+/// Like [`router`], mounted at `path` (e.g. `/mcp/agent` beside another endpoint).
+pub fn router_at<F, Fut>(
+    path: &str,
+    agent: Arc<Agent>,
+    config: HttpConfig,
+    authenticate: F,
+) -> Router
+where
+    F: Fn(HeaderMap) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = Result<Principal, AuthError>> + Send + 'static,
+{
     assert!(
         !config.allowed_hosts.is_empty(),
         "MCP needs an explicit host allowlist"
@@ -54,7 +68,7 @@ where
             .with_max_request_body_bytes(64 * 1024),
     );
     Router::new()
-        .route_service("/mcp", service)
+        .route_service(path, service)
         .layer(middleware::from_fn(
             move |mut request: Request, next: Next| {
                 let authenticate = authenticate.clone();

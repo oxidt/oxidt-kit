@@ -13,6 +13,7 @@ The policy model lives in `oxidt-agent-core`, with no HTTP or framework dependen
 - Read/write/external-effect annotations and structured tool results/errors.
 - Immediate writes require approval by default and fail closed. Durable actions persist approval requests.
 - MCP Streamable HTTP, an explicit host allowlist and a 64 KiB request limit.
+- Server instructions, static text resources and skills (MCP Skills extension).
 - A Topcoat route adapter, a minimal notebook example and a durable approval example.
 
 ## Run the Topcoat example
@@ -83,6 +84,30 @@ Each call runs in an `agent.tool` span using OpenTelemetry GenAI field names
 `otel.status_code`), exported by the host's `tracing-opentelemetry` layer.
 Durable actions add `agent.request_id` to the submission span and to the later
 `agent.decide`/`agent.execute` spans, so one ID joins submit, review and execution.
+
+## Instructions, resources and skills
+
+Teach a connecting agent how to use the tools, not just what they are:
+
+```rust,ignore
+let mut agent = Agent::new().with_instructions("Call list_work first, then claim_step …");
+agent.add_resource(TextResource::new("docs://app/limits.md", "limits", "text/markdown", LIMITS))?;
+agent.add_skill(Skill::from_files([
+    ("SKILL.md", include_str!("runbook/SKILL.md")),
+    ("roles/editor.md", include_str!("runbook/roles/editor.md")),
+])?)?; // or Skill::from_dir("runbook") at startup
+let mcp = oxidt_agent::router_at("/mcp/agent", Arc::new(agent), config, authenticate);
+```
+
+- `with_instructions` sets `instructions` in the `initialize` result (every client reads it).
+- `add_resource` serves static text through `resources/list` and `resources/read`.
+- `add_skill` follows the MCP Skills extension (`io.modelcontextprotocol/skills`, SEP-2640): `SKILL.md` needs YAML
+  frontmatter with `name` (lower-case letters, digits, `-`) and `description`; files are served as
+  `skill://<name>/<path>` resources, `skills/list` / `skills/get` return the manifest with `sha256:` digests and
+  sizes, and the capability is advertised under `extensions`. Only single-line `name` / `description` values are read.
+- Resources and skills are served to every authenticated principal, without permission filtering: ship only
+  static, non-tenant content. Capabilities appear only when something is registered.
+- `router_at(path, …)` mounts the endpoint elsewhere than `/mcp`.
 
 ## Durable actions and approvals
 

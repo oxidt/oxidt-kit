@@ -4,19 +4,24 @@
 #[cfg(feature = "durable")]
 pub mod durable;
 mod http;
+mod resources;
 
 #[cfg(feature = "topcoat")]
 pub use http::topcoat_route;
-pub use http::{AuthError, HttpConfig, router};
+pub use http::{AuthError, HttpConfig, router, router_at};
 pub use oxidt_agent_core::{AccessError, Approval, Capability, Effect, Principal};
+pub use resources::{Skill, TextResource, body as markdown_body, frontmatter};
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, GetSkillRequestParams,
+        GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult, ListToolsResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -38,11 +43,68 @@ struct Entry {
 #[derive(Default)]
 pub struct Agent {
     entries: BTreeMap<String, Entry>,
+    instructions: Option<String>,
+    resources: BTreeMap<String, TextResource>,
+    skills: Vec<Skill>,
 }
 
 impl Agent {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Server `instructions` in the MCP `initialize` result: how to use these
+    /// tools (order of calls, rules). Every client receives them.
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    /// Serve a static text resource (`resources/list`, `resources/read`) to
+    /// every authenticated principal. Not permission-filtered: no tenant data.
+    pub fn add_resource(&mut self, resource: TextResource) -> Result<(), RegistrationError> {
+        if resource.uri.trim().is_empty() || resource.name.trim().is_empty() {
+            return Err(RegistrationError::InvalidResource(resource.uri));
+        }
+        if self.resources.contains_key(&resource.uri) {
+            return Err(RegistrationError::DuplicateResource(resource.uri));
+        }
+        self.resources.insert(resource.uri.clone(), resource);
+        Ok(())
+    }
+
+    /// Serve a skill (MCP Skills extension): its files as `skill://<name>/<path>`
+    /// resources, plus `skills/list` and `skills/get`, and the
+    /// `io.modelcontextprotocol/skills` capability.
+    pub fn add_skill(&mut self, skill: Skill) -> Result<(), RegistrationError> {
+        if self.skills.iter().any(|s| s.name() == skill.name()) {
+            return Err(RegistrationError::DuplicateResource(skill.uri("SKILL.md")));
+        }
+        let resources: Vec<TextResource> = skill.resources().collect();
+        if let Some(taken) = resources
+            .iter()
+            .find(|r| self.resources.contains_key(&r.uri))
+        {
+            return Err(RegistrationError::DuplicateResource(taken.uri.clone()));
+        }
+        for r in resources {
+            self.resources.insert(r.uri.clone(), r);
+        }
+        self.skills.push(skill);
+        Ok(())
+    }
+
+    /// Registered resources, skill files included, ordered by URI.
+    pub fn resources(&self) -> impl Iterator<Item = &TextResource> {
+        self.resources.values()
+    }
+
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
     }
 
     /// Register a typed application function. Input must have an object JSON schema.
@@ -221,6 +283,12 @@ pub enum RegistrationError {
     InvalidCapability,
     #[error("Tool input must have an object JSON schema")]
     InvalidInputSchema,
+    #[error("A resource needs a URI and a name: {0}")]
+    InvalidResource(String),
+    #[error("Resource is already registered: {0}")]
+    DuplicateResource(String),
+    #[error("Invalid skill: {0}")]
+    InvalidSkill(String),
 }
 
 #[derive(Clone)]
@@ -237,9 +305,79 @@ fn principal(context: &RequestContext<RoleServer>) -> Result<Principal, McpError
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("oxidt-agent", env!("CARGO_PKG_VERSION")),
-        )
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        let capabilities = match (self.0.resources.is_empty(), self.0.skills.is_empty()) {
+            (true, _) => capabilities.build(),
+            (false, true) => capabilities.enable_resources().build(),
+            (false, false) => capabilities.enable_resources().enable_skills().build(),
+        };
+        let config = ServerConfig::new(capabilities).with_server_info(Implementation::new(
+            "oxidt-agent",
+            env!("CARGO_PKG_VERSION"),
+        ));
+        match &self.0.instructions {
+            Some(i) => config.with_instructions(i.clone()),
+            None => config,
+        }
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        principal(&context)?;
+        Ok(ListResourcesResult::with_all_items(
+            self.0
+                .resources
+                .values()
+                .map(TextResource::listing)
+                .collect(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        principal(&context)?;
+        let resource = self
+            .0
+            .resources
+            .get(&request.uri)
+            .ok_or_else(|| McpError::resource_not_found(request.uri.clone(), None))?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(resource.text.clone(), resource.uri.clone())
+                .with_mime_type(resource.mime_type.clone()),
+        ])
+        .into())
+    }
+
+    async fn list_skills(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        principal(&context)?;
+        Ok(ListSkillsResult::with_all_items(
+            self.0.skills.iter().map(Skill::manifest).collect(),
+        ))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        principal(&context)?;
+        self.0
+            .skills
+            .iter()
+            .map(Skill::manifest)
+            .find(|s| s.uri == request.uri)
+            .map(GetSkillResult::new)
+            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {}", request.uri), None))
     }
 
     async fn list_tools(

@@ -1,6 +1,6 @@
 [package]
 name = "oxidt-agent"
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ durable = ["dep:oxidt-jobs", "dep:sqlx", "dep:chrono", "dep:uuid"]
 [dependencies]
 oxidt-agent-core = { path = "../oxidt-agent-core", version = "0.1" }
 axum = "0.8"
-rmcp = { version = "3.8", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.11", default-features = false, features = ["server", "transport-streamable-http-server"] }
 schemars = "1.2"
 serde.workspace = true
 serde_json.workspace = true
