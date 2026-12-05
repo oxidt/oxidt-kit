@@ -1139,7 +1139,6 @@ async fn finalize_login(
         avatar_url: None,
         id_token: "local_login".to_string(),
     };
-    crate::session::login(session, &data).await?;
 
     if let Err(e) = auth_state.user_store.record_login(&data.id).await {
         warn!(user_id = %data.id, "Failed to record last login: {e:?}");
@@ -1163,14 +1162,12 @@ async fn finalize_login(
             .unwrap_or(false);
 
     let needs_tos = shared::needs_tos_acceptance(auth_config, user);
-    if needs_tos {
-        session
-            .insert(
-                crate::handlers::session_auth::TOS_PENDING_REDIRECT_KEY,
-                &redirect_url,
-            )
-            .await?;
-    }
+    crate::session::login_with_pending_terms(
+        session,
+        &data,
+        needs_tos.then_some(redirect_url.as_str()),
+    )
+    .await?;
 
     Ok(FinalizeResult {
         redirect_url,
@@ -1301,6 +1298,46 @@ mod tests {
         let sender = Arc::new(NoMail::default());
         let sent = sender.0.clone();
         (AuthState::local(store, sender, Arc::new(NoPasskeys)), sent)
+    }
+
+    #[tokio::test]
+    async fn local_login_with_pending_terms_withholds_the_session() {
+        let state = state(Arc::default());
+        let session = session();
+        let config = AuthConfig {
+            tos_version: Some("v2".into()),
+            ..Default::default()
+        };
+        let mut user = existing();
+        let login = super::finalize_login(&state, &config, &session, &user)
+            .await
+            .unwrap();
+        assert!(login.needs_tos);
+        assert!(matches!(
+            crate::UserSession::from_session(&session)
+                .await
+                .unwrap()
+                .data(),
+            Err(AuthError::UserNotLoggedIn)
+        ));
+
+        user.tos_acceptance = Some(AuthTosAcceptance {
+            latest_version: "v2".into(),
+            accepted: true,
+        });
+        let login = super::finalize_login(&state, &config, &session, &user)
+            .await
+            .unwrap();
+        assert!(!login.needs_tos);
+        assert_eq!(
+            crate::UserSession::from_session(&session)
+                .await
+                .unwrap()
+                .data()
+                .unwrap()
+                .id,
+            user.id
+        );
     }
 
     /// The deployment this feature exists for: an admin credential and no SMTP.

@@ -20,6 +20,7 @@ const SCRIPT: &str = include_str!("local_login.js");
 /// OTP with auto-passkey detection, passkey autofill, an optional password
 /// step, terms acceptance, and a one-time passkey enrollment offer.
 ///
+/// Pass `AuthConfig::open_registration` to show the signup hint when registration is open.
 /// Render it inside a full HTML document. `embed` leaves out the full-page
 /// wrapper, card and heading, for a host that frames the form itself. The
 /// locale is negotiated from the request (`oxidt_locale` cookie, then
@@ -30,6 +31,7 @@ pub async fn local_login_page(
     cx: &Cx,
     redirect_url: &str,
     #[default] embed: bool,
+    #[default] open_registration: bool,
     #[default] captcha: Option<(String, String)>,
     #[default] app_name: Option<String>,
     #[default] logo_src: Option<String>,
@@ -67,9 +69,11 @@ pub async fn local_login_page(
                                 >
                             }
                             <h1 class="text-2xl font-bold tracking-tight">(heading)</h1>
-                            <p class="text-sm text-base-content/60 mt-1.5">
-                                (t("Sign in or create an account"))
-                            </p>
+                            if open_registration {
+                                <p class="text-sm text-base-content/60 mt-1.5">
+                                    (t("Sign in or create an account"))
+                                </p>
+                            }
                         </div>
                     }
 
@@ -160,9 +164,11 @@ pub async fn local_login_page(
                                         (t("Sign in with a passkey"))
                                     </button>
                                 </div>
-                                <p class="text-xs text-base-content/40 text-center mt-3">
-                                    (t("No account yet? We'll create one for you."))
-                                </p>
+                                if open_registration {
+                                    <p class="text-xs text-base-content/40 text-center mt-3">
+                                        (t("No account yet? We'll create one for you."))
+                                    </p>
+                                }
                             </form>
                         </div>
 
@@ -380,13 +386,6 @@ pub async fn local_login_page(
                             class="animate-step-in space-y-4"
                         >
                             <div class="text-center">
-                                <div
-                                    data-new-user=""
-                                    hidden=(true)
-                                    class="badge badge-success badge-outline mb-2"
-                                >
-                                    (t("Account created"))
-                                </div>
                                 <p class="text-sm text-base-content/70">
                                     (t("We sent a verification code to"))
                                 </p>

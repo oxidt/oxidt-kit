@@ -108,3 +108,17 @@ mod local_login_page;
 pub use local_login_page::LocalLoginPage;
 
 pub mod locale;
+
+#[cfg(all(test, feature = "axum"))]
+mod tls_tests {
+    /// Guards the `prefer-post-quantum` rustls feature in Cargo.toml: reqwest's
+    /// clients (IdP discovery, JWKS, token, captcha) build on this provider.
+    #[test]
+    fn outbound_tls_offers_hybrid_post_quantum_key_share_first() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+}

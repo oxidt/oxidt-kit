@@ -438,7 +438,6 @@
       const body = { email: value };
       if (redirectUrl) body.redirect_url = redirectUrl;
       const resp = await postJson("/auth/session/start", body);
-      $("[data-new-user]").hidden = !resp.is_new_user;
       offerCode(resp.otp !== false);
       if (resp.captcha_required === true) {
         await completeCaptcha();

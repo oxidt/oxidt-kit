@@ -345,6 +345,17 @@ async fn ferriskey_app(idp: &str, sso_enabled: bool) -> Browser {
 }
 
 async fn app_with(config: AuthConfig, jwks: JwksCache, store: Arc<OneUserStore>) -> Browser {
+    app_with_sessions(config, jwks, store, MemoryStore::default()).await
+}
+
+/// As [`app_with`], over a given session store, so a test can restart the
+/// app with another configuration and keep the browser's session.
+async fn app_with_sessions(
+    config: AuthConfig,
+    jwks: JwksCache,
+    store: Arc<OneUserStore>,
+    sessions: MemoryStore,
+) -> Browser {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = format!("http://{}", listener.local_addr().unwrap());
     let config = AuthConfig {
@@ -356,7 +367,11 @@ async fn app_with(config: AuthConfig, jwks: JwksCache, store: Arc<OneUserStore>)
         ..state(store)
     };
     let router = crate::auth_router(config, auth_state)
-        .layer(SessionManagerLayer::new(MemoryStore::default()).with_secure(false));
+        .route(
+            "/builds",
+            get(|user: crate::UserSession| async move { user.data().map(|data| data.email) }),
+        )
+        .layer(SessionManagerLayer::new(sessions).with_secure(false));
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -501,6 +516,43 @@ async fn complete_with(
         .post_json("/auth/sso/complete", json!({ "id_token": sign(&c) }))
         .await;
     (resp.status().as_u16(), resp.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_protected_page_requires_terms_even_after_sso_completes() {
+    let issuer = mock_issuer(None).await;
+    let config = AuthConfig {
+        tos_version: Some("v2".to_string()),
+        open_registration: true,
+        ..Default::default()
+    };
+    let store = Arc::new(OneUserStore::default());
+    let mut browser = app_with(config, JwksCache::oidc(&issuer, CLIENT_ID), store.clone()).await;
+    let (status, body) = complete_with(&mut browser, &issuer, |_| {}).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["redirect_url"],
+        super::tos_redirect_url("/login")
+    );
+    assert_eq!(browser.get("/builds").await.status(), 401);
+
+    let response = browser
+        .post_json("/auth/session/accept-tos", json!({}))
+        .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["redirect_url"],
+        "/builds"
+    );
+    assert_eq!(
+        browser.get("/builds").await.text().await.unwrap(),
+        "ann@example.com"
+    );
+    let recorded = store.terms.lock().unwrap();
+    let (id, terms) = recorded.as_ref().unwrap();
+    assert_eq!(id, "new");
+    assert!(terms.accepted);
+    assert_eq!(terms.latest_version, "v2");
 }
 
 /// Registration closed to ann: an allowlist naming someone else.
@@ -662,4 +714,97 @@ async fn ferriskey_mode_keeps_the_custom_login_and_gates_sso_on_the_flag() {
         .post_json("/auth/session/start", json!({ "email": "ann@example.com" }))
         .await;
     assert_ne!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn a_flow_without_a_nonce_is_refused() {
+    let issuer = mock_issuer(None).await;
+    let cache = JwksCache::oidc(&issuer, CLIENT_ID);
+    let token = sign(&claims(&issuer, "n"));
+    let flow = |nonce: Option<&str>| crate::ferriskey::FerrisKeyFlow {
+        nonce: nonce.map(str::to_string),
+        ..Default::default()
+    };
+    for stored in [None, Some("")] {
+        let res = super::resolve_id_token(&cache, &flow(stored), &token).await;
+        assert!(matches!(res, Err(crate::error::AuthError::Unauthorized(_))));
+    }
+    assert!(
+        super::resolve_id_token(&cache, &flow(Some("n")), &token)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn turning_terms_off_releases_a_session_waiting_on_them() {
+    let issuer = mock_issuer(None).await;
+    let sessions = MemoryStore::default();
+    let store = Arc::new(OneUserStore::default());
+    let with_terms = AuthConfig {
+        tos_version: Some("v2".to_string()),
+        open_registration: true,
+        ..Default::default()
+    };
+    let mut browser = app_with_sessions(
+        with_terms,
+        JwksCache::oidc(&issuer, CLIENT_ID),
+        store.clone(),
+        sessions.clone(),
+    )
+    .await;
+    let (status, _) = complete_with(&mut browser, &issuer, |_| {}).await;
+    assert_eq!(status, 200);
+
+    // Redeploy with terms off; the browser keeps its session cookie.
+    let without_terms = AuthConfig {
+        open_registration: true,
+        ..Default::default()
+    };
+    let restarted = app_with_sessions(
+        without_terms,
+        JwksCache::oidc(&issuer, CLIENT_ID),
+        store,
+        sessions,
+    )
+    .await;
+    browser.app = restarted.app;
+    assert_eq!(browser.get("/builds").await.status(), 401);
+
+    let response = browser
+        .post_json("/auth/session/accept-tos", json!({}))
+        .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["redirect_url"],
+        "/builds"
+    );
+    assert_eq!(
+        browser.get("/builds").await.text().await.unwrap(),
+        "ann@example.com"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_email_links_an_existing_account_only_when_the_app_allows_it() {
+    let issuer = mock_issuer(None).await;
+    for (link, expected) in [(false, 401), (true, 200)] {
+        let store = Arc::new(OneUserStore {
+            by_email: Some(victim()),
+            ..Default::default()
+        });
+        let config = AuthConfig {
+            link_accounts_by_email: link,
+            ..Default::default()
+        };
+        let mut browser =
+            app_with(config, JwksCache::oidc(&issuer, CLIENT_ID), store.clone()).await;
+        let (status, _) = complete_with(&mut browser, &issuer, |c| {
+            c["email"] = json!("victim@example.com");
+        })
+        .await;
+        assert_eq!(status, expected, "link_accounts_by_email = {link}");
+        assert_eq!(store.sub_updates.lock().unwrap().len(), usize::from(link));
+        assert!(store.created.lock().unwrap().is_empty());
+    }
 }

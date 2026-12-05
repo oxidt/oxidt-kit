@@ -60,6 +60,12 @@ pub struct AuthConfig {
     /// bootstrap rule. Pair it with a captcha (`CAPTCHA_URL` and friends):
     /// with that unset, nothing stands in front of account creation.
     pub open_registration: bool,
+    /// Let an identity-provider login whose verified email matches an existing
+    /// account take that account over, re-keying it to the new `sub`. Needed
+    /// while moving users to a new identity provider; off otherwise, since it
+    /// also hands a reassigned address (a former employee's mailbox) the
+    /// previous holder's account. Off, such a login is refused.
+    pub link_accounts_by_email: bool,
 
     // ── Password login (local mode) ───────────────────────────────
     /// Offer a password step on the self-owned login flow
@@ -113,6 +119,7 @@ impl Default for AuthConfig {
             allowed_registration_emails: Vec::new(),
             allowed_registration_domains: Vec::new(),
             open_registration: false,
+            link_accounts_by_email: false,
             password_login: false,
             passkey_only_once_enrolled: false,
             tos_version: None,

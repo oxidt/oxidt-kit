@@ -46,9 +46,6 @@ const FLOW_KEY: &str = "ferriskey.flow";
 const FERRISKEY_USER_ID_KEY: &str = "ferriskey.user_id";
 const LOGIN_EMAIL_KEY: &str = "login.email";
 
-// TOS acceptance
-pub(crate) const TOS_PENDING_REDIRECT_KEY: &str = "tos.pending_redirect";
-
 // Deferred user creation: set when a new user starts login but hasn't verified OTP yet.
 // The FerrisKey user is only created after OTP is verified, preventing bot-created accounts.
 const DEFERRED_NEW_USER_KEY: &str = "ferriskey.deferred_new_user";
@@ -256,39 +253,46 @@ async fn exchange_and_resolve(
 
 /// Validate an id_token against JWKS and bind it to `flow` through the nonce.
 ///
-/// The nonce is what ties the token to this login attempt, so when the flow
-/// carries one the claim must be present and equal — a token minted for some
-/// other flow, or one that lost its nonce, is refused. In SSO mode the
-/// id_token arrives from the browser, so this is the only binding there is.
+/// The nonce is what ties the token to this login attempt, so the flow must
+/// carry one and the claim must be present and equal — a token minted for some
+/// other flow, or one that lost its nonce, is refused. A flow without a nonce
+/// (stored by an older release) is refused too, and the user starts over. In
+/// SSO mode the id_token arrives from the browser, so this is the only binding
+/// there is.
 pub(super) async fn resolve_id_token(
     jwks: &crate::jwt::JwksCache,
     flow: &FerrisKeyFlow,
     id_token: &str,
 ) -> AuthResult<AuthUserInfo> {
     let claims = jwks.validate_token(id_token).await.map_err(|e| {
-        AuthError::ServerStateError(format!("Failed to validate FerrisKey id_token: {e}"))
+        AuthError::ServerStateError(format!(
+            "Failed to validate identity provider id_token: {e}"
+        ))
     })?;
 
-    if let Some(expected_nonce) = flow.nonce.as_deref() {
-        let matches = claims.nonce.as_deref().is_some_and(|returned| {
-            returned
-                .as_bytes()
-                .ct_eq(expected_nonce.as_bytes())
-                .unwrap_u8()
-                == 1
-        });
-        if !matches {
-            warn!("FerrisKey id_token nonce missing or mismatched — possible token replay");
-            return Err(AuthError::Unauthorized(
-                "Login flow nonce mismatch — please retry".to_string(),
-            ));
-        }
+    let expected_nonce = flow
+        .nonce
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| AuthError::Unauthorized("Login flow expired — please retry".to_string()))?;
+    let matches = claims.nonce.as_deref().is_some_and(|returned| {
+        returned
+            .as_bytes()
+            .ct_eq(expected_nonce.as_bytes())
+            .unwrap_u8()
+            == 1
+    });
+    if !matches {
+        warn!("Identity provider id_token nonce missing or mismatched — possible token replay");
+        return Err(AuthError::Unauthorized(
+            "Login flow nonce mismatch — please retry".to_string(),
+        ));
     }
 
     // Accounts are keyed by address as well as by sub, so an id_token that
     // carries no email is refused rather than resolved to an empty one.
     let email = claims.email.filter(|e| !e.is_empty()).ok_or_else(|| {
-        AuthError::ServerStateError("FerrisKey id_token has no email claim".to_string())
+        AuthError::ServerStateError("Identity provider id_token has no email claim".to_string())
     })?;
 
     Ok(AuthUserInfo {
@@ -955,9 +959,15 @@ pub(super) async fn finalize_login(
     // A generic issuer's new identities are admitted by this app's
     // registration policy (see `admit_new_oidc_account`); FerrisKey's are not.
     let admit_with = auth_state.jwks_cache.is_oidc().then_some(auth_config);
-    let user = lookup_or_admit_user(auth_state, info, admit_with).await?;
+    let user = lookup_or_admit_user(
+        auth_state,
+        info,
+        auth_config.link_accounts_by_email,
+        admit_with,
+    )
+    .await?;
 
-    info!("FerrisKey login successful for user {}", user.id);
+    info!("Identity provider login successful for user {}", user.id);
 
     let username = user
         .display_name
@@ -976,7 +986,6 @@ pub(super) async fn finalize_login(
         avatar_url: None,
         id_token: "ferriskey_login".to_string(),
     };
-    crate::session::login(session, &data).await?;
 
     if let Err(e) = auth_state.user_store.record_login(&data.id).await {
         tracing::warn!(user_id = %data.id, "Failed to record last_login_at: {e:?}");
@@ -996,24 +1005,19 @@ pub(super) async fn finalize_login(
     session.remove::<bool>(DEFERRED_NEW_USER_KEY).await?;
     session.remove::<u32>(PASSWORD_ATTEMPTS_KEY).await?;
 
-    if crate::handlers::shared::needs_tos_acceptance(auth_config, &user) {
-        let redirect_url =
-            determine_post_login_redirect(auth_state, auth_config, session, &user).await?;
-        session
-            .insert(TOS_PENDING_REDIRECT_KEY, &redirect_url)
-            .await?;
-        Ok(FinalizeResult {
-            redirect_url: None,
-            needs_tos_acceptance: true,
-        })
-    } else {
-        let redirect_url =
-            determine_post_login_redirect(auth_state, auth_config, session, &user).await?;
-        Ok(FinalizeResult {
-            redirect_url: Some(redirect_url),
-            needs_tos_acceptance: false,
-        })
-    }
+    let redirect_url =
+        determine_post_login_redirect(auth_state, auth_config, session, &user).await?;
+    let needs_tos_acceptance = shared::needs_tos_acceptance(auth_config, &user);
+    crate::session::login_with_pending_terms(
+        session,
+        &data,
+        needs_tos_acceptance.then_some(redirect_url.as_str()),
+    )
+    .await?;
+    Ok(FinalizeResult {
+        redirect_url: (!needs_tos_acceptance).then_some(redirect_url),
+        needs_tos_acceptance,
+    })
 }
 
 // ── POST /auth/session/accept-tos ───────────────────────────────────
@@ -1024,11 +1028,25 @@ pub async fn accept_tos_handler(
     user_session: crate::session::UserSession,
     session: tower_sessions::Session,
 ) -> AuthResult<Json<VerifyResponse>> {
-    let user_data = user_session.data()?;
+    let user_data = user_session.data_for_terms()?;
     let Some(tos_version) = auth_config.tos_version.clone() else {
-        return Err(AuthError::BadRequest(
-            "Terms acceptance is not enabled".to_string(),
-        ));
+        // Terms were switched off after this session was asked to accept
+        // them: release the pending redirect rather than strand the session.
+        let Some(redirect_url) = session
+            .remove::<String>(crate::session::TOS_PENDING_REDIRECT_KEY)
+            .await?
+        else {
+            return Err(AuthError::BadRequest(
+                "Terms acceptance is not enabled".to_string(),
+            ));
+        };
+        return Ok(Json(VerifyResponse {
+            success: true,
+            redirect_url: Some(redirect_url),
+            needs_tos_acceptance: None,
+            error: None,
+            retry_after_seconds: None,
+        }));
     };
 
     auth_state
@@ -1047,7 +1065,7 @@ pub async fn accept_tos_handler(
         })?;
 
     let redirect_url = session
-        .remove::<String>(TOS_PENDING_REDIRECT_KEY)
+        .remove::<String>(crate::session::TOS_PENDING_REDIRECT_KEY)
         .await?
         .unwrap_or_else(|| "/dashboard".to_string());
 

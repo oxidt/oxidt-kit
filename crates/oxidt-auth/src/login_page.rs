@@ -10,6 +10,9 @@ use dioxus::prelude::*;
 #[component]
 pub fn LoginPage(
     redirect_url: String,
+    /// Pass `AuthConfig::open_registration` to show the signup hint.
+    #[props(default)]
+    open_registration: bool,
     #[props(default)] on_success: EventHandler<String>,
     /// Fired alongside `on_success` when the completed flow created a new
     /// account (registration) rather than signing in an existing user — e.g.
@@ -477,8 +480,10 @@ pub fn LoginPage(
                                     }
                                     {crate::locale::tr("Continue")}
                                 }
-                                p { class: "text-xs text-base-content/40 text-center mt-3",
-                                    {crate::locale::tr("No account yet? We'll create one for you.")}
+                                if open_registration {
+                                    p { class: "text-xs text-base-content/40 text-center mt-3",
+                                        {crate::locale::tr("No account yet? We'll create one for you.")}
+                                    }
                                 }
                             }
                         ),
@@ -549,11 +554,6 @@ pub fn LoginPage(
                         LoginStep::OtpCodeInput => rsx!(
                             div { class: "space-y-4",
                                 div { class: "text-center",
-                                    if is_new_user() {
-                                        div { class: "badge badge-success badge-outline mb-2",
-                                            {crate::locale::tr("Account created")}
-                                        }
-                                    }
                                     p { class: "text-sm text-base-content/70",
                                         {crate::locale::tr("We sent a verification code to")}
                                     }
@@ -737,8 +737,10 @@ pub fn LoginPage(
                         // Logo / header
                         div { class: "text-center mb-6",
                             h1 { class: "text-2xl font-bold", {crate::locale::tr("Welcome")} }
-                            p { class: "text-sm text-base-content/60 mt-1",
-                                {crate::locale::tr("Sign in or create an account")}
+                            if open_registration {
+                                p { class: "text-sm text-base-content/60 mt-1",
+                                    {crate::locale::tr("Sign in or create an account")}
+                                }
                             }
                         }
                         {inner}

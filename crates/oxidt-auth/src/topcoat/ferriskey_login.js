@@ -266,7 +266,6 @@
       const body = { email: value };
       if (redirectUrl) body.redirect_url = redirectUrl;
       const resp = await postJson("/auth/session/start", body);
-      $("[data-new-user]").hidden = !resp.is_new_user;
       $('[data-action="use-password"]').hidden = !resp.has_password;
       if (resp.captcha_required === true) {
         show("email");

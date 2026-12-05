@@ -1,6 +1,6 @@
 //! Development-only login bypass.
 //!
-//! Signs in as a fixed local user without going through FerrisKey, so you can
+//! Signs in as a fixed local user without contacting an identity provider, so you can
 //! iterate on authenticated pages without a running IdP. The session it creates
 //! carries `id_token = "dev_mode_token"`, which [`crate::session::logout`] uses
 //! to route logout back to the dev login page.
@@ -51,7 +51,7 @@ pub struct DevLoginForm {
     redirect_url: Option<String>,
 }
 
-/// `POST /auth/dev-login` — sign in as the local dev user, bypassing FerrisKey.
+/// `POST /auth/dev-login` — sign in as the local dev user, bypassing the identity provider.
 ///
 /// Only present in debug builds, and only active when `DEV_LOGIN=true`.
 pub async fn dev_login_handler(

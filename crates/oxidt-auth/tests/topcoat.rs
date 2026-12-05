@@ -96,12 +96,21 @@ mod login_page {
 
     #[page("/login")]
     async fn login(cx: &topcoat::context::Cx) -> Result<impl View> {
-        Ok(view! { local_login_page(redirect_url: "/home") })
+        let config = topcoat::router::request::extensions(cx)
+            .get::<oxidt_auth::AuthConfig>()
+            .unwrap();
+        Ok(
+            view! { local_login_page(redirect_url: "/home", open_registration: config.open_registration) },
+        )
     }
 
-    async fn render(accept_language: &str) -> String {
+    async fn render(accept_language: &str, open_registration: bool) -> String {
         let app = Router::builder().page(login).build();
         let req = Request::get("/login")
+            .extension(oxidt_auth::AuthConfig {
+                open_registration,
+                ..Default::default()
+            })
             .header("accept-language", accept_language)
             .body(().into())
             .unwrap();
@@ -110,7 +119,11 @@ mod login_page {
 
     #[tokio::test]
     async fn renders_every_step_and_the_unescaped_script() {
-        let html = render("en").await;
+        let html = render("en", false).await;
+        assert!(!html.contains("No account yet?"));
+        assert!(!html.contains("Sign in or create an account"));
+        assert!(!html.contains("Account created"));
+        assert!(html.contains("We sent a verification code to"));
         for step in [
             "email",
             "passkey",
@@ -134,8 +147,10 @@ mod login_page {
 
     #[tokio::test]
     async fn negotiates_german() {
-        let html = render("de").await;
-        assert!(html.contains("Anmelden oder Konto erstellen"));
+        let html = render("de", true).await;
+        let markup = html.split("<script").next().unwrap();
+        assert!(markup.contains("Anmelden oder Konto erstellen"));
+        assert!(markup.contains("Noch kein Konto?"));
         assert!(
             html.contains("\"Back\""),
             "German catalog is shipped to the script"
@@ -156,6 +171,7 @@ mod ferriskey_login_page {
     struct LoginQuery {
         redirect_url: Option<String>,
         embed: Option<bool>,
+        open_registration: Option<bool>,
     }
 
     #[page("/login")]
@@ -165,7 +181,10 @@ mod ferriskey_login_page {
             .and_then(|q| q.redirect_url.clone())
             .unwrap_or_default();
         let embed = query.and_then(|q| q.embed).unwrap_or_default();
-        Ok(view! { ferriskey_login_page(redirect_url: &redirect_url, embed: embed) })
+        let open_registration = query.and_then(|q| q.open_registration).unwrap_or_default();
+        Ok(
+            view! { ferriskey_login_page(redirect_url: &redirect_url, embed: embed, open_registration: open_registration) },
+        )
     }
 
     async fn render(query: &str, accept_language: &str) -> String {
@@ -180,6 +199,10 @@ mod ferriskey_login_page {
     #[tokio::test]
     async fn renders_every_step_and_the_unescaped_script() {
         let html = render("redirect_url=/home", "en").await;
+        assert!(!html.contains("No account yet?"));
+        assert!(!html.contains("Sign in or create an account"));
+        assert!(!html.contains("Account created"));
+        assert!(html.contains("We sent a verification code to"));
         for step in [
             "email",
             "detecting",
@@ -225,8 +248,10 @@ mod ferriskey_login_page {
 
     #[tokio::test]
     async fn negotiates_german() {
-        let html = render("redirect_url=/home", "de").await;
-        assert!(html.contains("Anmelden oder Konto erstellen"));
+        let html = render("redirect_url=/home&open_registration=true", "de").await;
+        let markup = html.split("<script").next().unwrap();
+        assert!(markup.contains("Anmelden oder Konto erstellen"));
+        assert!(markup.contains("Noch kein Konto?"));
         assert!(
             html.contains("\"Back\""),
             "German catalog is shipped to the script"

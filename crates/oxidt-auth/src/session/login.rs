@@ -1,15 +1,29 @@
 //! Login helper: set session data.
 
-use crate::error::{AuthError, AuthResult};
+use crate::error::AuthResult;
 use crate::session::LoggedInData;
 
+pub(crate) const TOS_PENDING_REDIRECT_KEY: &str = "tos.pending_redirect";
 pub const LOGGED_IN_USER_SESSION_KEY: &str = "logged_in_data";
 
 /// Helper function to log the user in by setting the session data.
 pub async fn login(session: &tower_sessions::Session, data: &LoggedInData) -> AuthResult<()> {
-    session
-        .insert(LOGGED_IN_USER_SESSION_KEY, data)
-        .await
-        .map_err(AuthError::from)?;
+    login_with_pending_terms(session, data, None).await
+}
+
+pub(crate) async fn login_with_pending_terms(
+    session: &tower_sessions::Session,
+    data: &LoggedInData,
+    pending_redirect: Option<&str>,
+) -> AuthResult<()> {
+    // Install the gate before exposing the new identity. A subsequent login
+    // that needs no terms clears the previous identity's pending redirect.
+    if let Some(redirect) = pending_redirect {
+        session.insert(TOS_PENDING_REDIRECT_KEY, redirect).await?;
+    }
+    session.insert(LOGGED_IN_USER_SESSION_KEY, data).await?;
+    if pending_redirect.is_none() {
+        session.remove::<String>(TOS_PENDING_REDIRECT_KEY).await?;
+    }
     Ok(())
 }

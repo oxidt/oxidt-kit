@@ -1,7 +1,7 @@
 //! UserSession extractor and LoggedInData type.
 
 use crate::error::AuthError;
-use crate::session::login::LOGGED_IN_USER_SESSION_KEY;
+use crate::session::login::{LOGGED_IN_USER_SESSION_KEY, TOS_PENDING_REDIRECT_KEY};
 
 use axum::http::request::Parts;
 
@@ -17,17 +17,26 @@ pub struct LoggedInData {
 }
 
 /// Used for extracting in the server functions.
-/// If the `data` is `Some`, the user is logged in.
+/// Login data is available after any required terms have been accepted.
 #[derive(Clone)]
 pub struct UserSession {
     data: Option<LoggedInData>,
+    terms_pending: bool,
 }
 
 impl UserSession {
     /// Get the [`LoggedInData`].
     ///
-    /// Raises a [`AuthError::UserNotLoggedIn`] error if the user is not logged in.
+    /// Returns [`AuthError::UserNotLoggedIn`] for anonymous sessions and pending terms.
     pub fn data(self) -> Result<LoggedInData, AuthError> {
+        if self.terms_pending {
+            return Err(AuthError::UserNotLoggedIn);
+        }
+        self.data_for_terms()
+    }
+
+    /// Only the acceptance handler may use the identity while terms are pending.
+    pub(crate) fn data_for_terms(self) -> Result<LoggedInData, AuthError> {
         self.data.ok_or(AuthError::UserNotLoggedIn)
     }
 
@@ -37,7 +46,14 @@ impl UserSession {
             .get::<LoggedInData>(LOGGED_IN_USER_SESSION_KEY)
             .await?;
 
-        Ok(Self { data })
+        let terms_pending = session
+            .get::<String>(TOS_PENDING_REDIRECT_KEY)
+            .await?
+            .is_some();
+        Ok(Self {
+            data,
+            terms_pending,
+        })
     }
 }
 

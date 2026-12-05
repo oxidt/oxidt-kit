@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "oxidt-auth"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3173,6 +3173,7 @@ dependencies = [
  "oxidt-crypto",
  "reqwest 0.13.4",
  "ring",
+ "rustls",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

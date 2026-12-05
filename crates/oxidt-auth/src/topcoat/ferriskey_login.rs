@@ -22,6 +22,7 @@ const SCRIPT: &str = include_str!("ferriskey_login.js");
 /// gated registration, terms acceptance, and the dev login in debug builds
 /// with `DEV_LOGIN=true`.
 ///
+/// Pass `AuthConfig::open_registration` to show the signup hint when registration is open.
 /// Render it inside a full HTML document. `redirect_url` is where to go after
 /// login; anything but a relative path is dropped, so the server's default
 /// applies. `embed` leaves out the full-page wrapper, card and heading, for a
@@ -33,6 +34,7 @@ pub async fn ferriskey_login_page(
     cx: &Cx,
     redirect_url: &str,
     #[default] embed: bool,
+    #[default] open_registration: bool,
     #[default] captcha: Option<(String, String)>,
 ) -> Result<impl View> {
     let locale = Locale::from_headers(request::headers(cx));
@@ -59,17 +61,19 @@ pub async fn ferriskey_login_page(
             data-start=(start)
         >
             if embed {
-                steps(redirect_url: redirect_url, captcha: captcha)
+                steps(redirect_url: redirect_url, captcha: captcha, open_registration: open_registration)
             } else {
                 <div class="card w-full max-w-md bg-base-100 shadow-xl">
                     <div class="card-body">
                         <div class="text-center mb-6">
                             <h1 class="text-2xl font-bold">(t("Welcome"))</h1>
-                            <p class="text-sm text-base-content/60 mt-1">
-                                (t("Sign in or create an account"))
-                            </p>
+                            if open_registration {
+                                <p class="text-sm text-base-content/60 mt-1">
+                                    (t("Sign in or create an account"))
+                                </p>
+                            }
                         </div>
-                        steps(redirect_url: redirect_url, captcha: captcha)
+                        steps(redirect_url: redirect_url, captcha: captcha, open_registration: open_registration)
                     </div>
                 </div>
             }
@@ -87,6 +91,7 @@ async fn steps(
     cx: &Cx,
     redirect_url: &str,
     captcha: Option<(String, String)>,
+    open_registration: bool,
 ) -> Result<impl View> {
     let locale = Locale::from_headers(request::headers(cx));
     let t = move |text: &str| tr_in(locale, text);
@@ -149,9 +154,11 @@ async fn steps(
                         spinner()
                         (t("Continue"))
                     </button>
-                    <p class="text-xs text-base-content/40 text-center mt-3">
-                        (t("No account yet? We'll create one for you."))
-                    </p>
+                    if open_registration {
+                        <p class="text-xs text-base-content/40 text-center mt-3">
+                            (t("No account yet? We'll create one for you."))
+                        </p>
+                    }
                 </form>
             </div>
 
@@ -215,13 +222,6 @@ async fn steps(
 
             <div data-step="otp" hidden=(true) class="space-y-4">
                 <div class="text-center">
-                    <div
-                        data-new-user=""
-                        hidden=(true)
-                        class="badge badge-success badge-outline mb-2"
-                    >
-                        (t("Account created"))
-                    </div>
                     <p class="text-sm text-base-content/70">
                         (t("We sent a verification code to"))
                     </p>

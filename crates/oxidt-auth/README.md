@@ -198,7 +198,8 @@ trailing `/` aside). The `ferriskey_*` fields and `sso_enabled` are not read.
 - id_token: RS256 with a `kid` from `jwks_uri`, `aud` = client id and nothing
   else (a second audience, or an `azp` naming another client, is rejected),
   the flow's `nonce`, and an `email`; account binding follows the security
-  notes (`sub` first, an existing address only when `email_verified` is `true`)
+  notes (`sub` first; an existing address only with `link_accounts_by_email`
+  on and `email_verified` `true`)
 - **registration is the app's**: the issuer proves who someone is, not that
   they may use this app. An identity with an account here signs in; a new
   account is created only when `email_verified` is `true` and the app's
@@ -469,11 +470,14 @@ deployment, not by the attacker. The local password step is also capped per
 account (10 failures per 15 minutes, in-process, so N replicas allow N×),
 so a client discarding its cookie gets no fresh guesses.
 
-**An id_token's email may only claim an existing account when the IdP marks it
-`email_verified`.** An unverified match is refused with 401 rather than migrated
-or duplicated, so a FerrisKey user whose address was never verified cannot log
-into a local account that happens to share it. Email-OTP logins count as
-verified by construction.
+**An identity-provider login never takes over an existing account by email
+unless `AuthConfig::link_accounts_by_email` is on.** Off (the default), a new
+`sub` whose email matches an account is refused with 401, so a reassigned
+address (a former employee's mailbox) does not inherit the previous holder's
+account. Turn it on only while moving users to a new identity provider. Even
+then the IdP must mark the email `email_verified`: an unverified match is
+refused rather than migrated or duplicated. Email-OTP logins count as verified
+by construction.
 
 **`trust_proxy_headers` defaults to `false`.** Only turn it on behind a reverse
 proxy you control; otherwise a client can spoof `X-Forwarded-For` and get a

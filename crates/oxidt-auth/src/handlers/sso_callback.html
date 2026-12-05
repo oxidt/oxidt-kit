@@ -6,24 +6,33 @@
 <meta name="referrer" content="no-referrer">
 <title>Signing you in…</title>
 <style nonce="__CSP_NONCE__">
-  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  :root { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+  main { box-sizing: border-box; width: min(100%, 30rem); padding: 2rem; overflow-wrap: anywhere; }
+  h1 { margin: 0; font-size: 1.5rem; }
 </style>
 </head>
 <body>
-<p id="msg">Signing you in…</p>
+<main>
+  <h1 id="heading">Signing you in…</h1>
+  <div id="failure" hidden>
+    <p id="reason"></p>
+    <a id="retry">Try again</a>
+  </div>
+</main>
 <script type="application/json" id="sso-config">__SSO_CONFIG__</script>
 <script nonce="__CSP_NONCE__">
 (function () {
   var c = JSON.parse(document.getElementById('sso-config').textContent);
-  var msg = document.getElementById('msg');
+  history.replaceState(null, '', location.pathname + location.hash);
   function fail(reason) {
-    msg.textContent = 'Sign-in failed (' + reason + '). ';
-    var a = document.createElement('a');
-    a.href = c.restart_url;
-    a.textContent = 'Try again';
-    msg.appendChild(a);
+    document.title = 'Sign-in failed';
+    document.getElementById('heading').textContent = document.title;
+    document.getElementById('reason').textContent = reason;
+    document.getElementById('retry').href = c.restart_url;
+    document.getElementById('failure').hidden = false;
   }
-  // Redeemed from the browser so FerrisKey's identity cookie lands here.
+  // Redeemed from the browser so the identity provider's cookie lands here.
   fetch(c.token_url, {
     method: 'POST',
     credentials: 'include',

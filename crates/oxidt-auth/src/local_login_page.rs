@@ -26,6 +26,9 @@ use dioxus::prelude::*;
 #[component]
 pub fn LocalLoginPage(
     redirect_url: String,
+    /// Pass `AuthConfig::open_registration` to show the signup hint.
+    #[props(default)]
+    open_registration: bool,
     #[props(default)] on_success: EventHandler<String>,
     /// Fired just before `on_success` when the flow registered a new account
     /// (a verified code for an address that had none), for signup analytics.
@@ -731,8 +734,10 @@ pub fn LocalLoginPage(
                             }
                         }
 
-                        p { class: "text-xs text-base-content/40 text-center mt-3",
-                            {crate::locale::tr("No account yet? We'll create one for you.")}
+                        if open_registration {
+                            p { class: "text-xs text-base-content/40 text-center mt-3",
+                                {crate::locale::tr("No account yet? We'll create one for you.")}
+                            }
                         }
                     }
                 ),
@@ -941,11 +946,6 @@ pub fn LocalLoginPage(
                 LoginStep::OtpCodeInput => rsx!(
                     div { class: "space-y-4",
                         div { class: "text-center",
-                            if is_new_user() {
-                                div { class: "badge badge-success badge-outline mb-2",
-                                    {crate::locale::tr("Account created")}
-                                }
-                            }
                             p { class: "text-sm text-base-content/70",
                                 {crate::locale::tr("We sent a verification code to")}
                             }
@@ -1094,8 +1094,10 @@ pub fn LocalLoginPage(
                                 None => crate::locale::tr("Sign in"),
                             }
                         }
-                        p { class: "text-sm text-base-content/60 mt-1.5",
-                            {crate::locale::tr("Sign in or create an account")}
+                        if open_registration {
+                            p { class: "text-sm text-base-content/60 mt-1.5",
+                                {crate::locale::tr("Sign in or create an account")}
+                            }
                         }
                     }
 

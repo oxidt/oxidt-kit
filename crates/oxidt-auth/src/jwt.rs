@@ -68,7 +68,7 @@ pub(crate) fn is_secure_issuer_url(url: &str) -> bool {
     }
 }
 
-/// Claims extracted from a validated FerrisKey JWT.
+/// Claims extracted from a validated identity provider JWT.
 #[derive(Debug, Deserialize)]
 pub struct OidcJwtClaims {
     pub sub: String,

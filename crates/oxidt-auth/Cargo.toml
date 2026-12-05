@@ -135,7 +135,19 @@ name = "oxidt-auth"
 # party by its host instead of the hard-coded "SeggWat". Breaking: `AuthConfig`
 # gains a required field, and generic OIDC apps whose policy is closed (the
 # default once a user exists) refuse new SSO users until they allow them.
-version = "0.20.0"
+# 0.21.0 keeps a session behind the terms step until they are accepted (both
+# flows), and releases it if terms are switched off meanwhile; the SSO callback
+# page strips the code from the address bar before redeeming it and shows a
+# proper failure state; the login pages show the sign-up hints only with
+# `open_registration` (Topcoat pages gain the prop) and drop the "Account
+# created" badge. Adds `AuthConfig::link_accounts_by_email` (default off): an
+# identity-provider login whose verified email matches an existing account is
+# refused instead of taking that account over, so turn it on only while moving
+# users to a new IdP. An id_token is refused when its stored flow carries no
+# nonce. The `axum` feature enables rustls `prefer-post-quantum`, so outbound
+# TLS offers X25519MLKEM768 first. Breaking: `AuthConfig` gains a required
+# field, and apps that relied on silent re-linking must turn it on.
+version = "0.21.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -166,6 +178,16 @@ reqwest = { version = "0.13.1", default-features = false, features = [
     "json",
     "query",
     "form",
+], optional = true }
+# Named only for `prefer-post-quantum`, which reqwest's default-features-off
+# rustls leaves out: with it the aws-lc-rs provider offers the hybrid
+# X25519MLKEM768 key share first instead of after three classical groups, so
+# IdP traffic recorded today gets hybrid protection wherever the IdP supports it.
+# Cargo unifies features, so every reqwest client in the app binary gains it.
+# reqwest uses the process default provider when one is installed: an app that
+# installs `rustls::crypto::ring` (no ML-KEM at all) stays classical regardless.
+rustls = { version = "0.23.46", default-features = false, features = [
+    "prefer-post-quantum",
 ], optional = true }
 tracing = { workspace = true, optional = true }
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"], optional = true }
@@ -231,6 +253,7 @@ axum = [
     "dep:axum",
     "dep:tower-sessions",
     "dep:reqwest",
+    "dep:rustls",
     "dep:tracing",
     "dep:chrono",
     "dep:url",

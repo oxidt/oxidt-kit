@@ -1,7 +1,7 @@
-//! Browser-redirect login ("SSO mode") against FerrisKey's hosted login page.
+//! Browser-redirect login ("SSO mode") against the identity provider's hosted login page.
 //!
 //! `GET /auth/sso/start` mints the OIDC request (state, nonce, PKCE) into the
-//! session and sends the browser to FerrisKey. FerrisKey comes back to
+//! session and sends the browser to the identity provider, which redirects back to
 //! `GET /auth/callback?code&state`, which serves a small page that redeems the
 //! code **from the browser** and posts the id_token to
 //! `POST /auth/sso/complete`; that handler validates it and opens the session.
@@ -133,12 +133,12 @@ pub async fn sso_callback(
 }
 
 /// The callback page with a CSP that runs only its own nonce'd script and
-/// style, and lets it talk only to FerrisKey's token endpoint and back to us.
+/// style, and lets it talk only to the identity provider's token endpoint and back to us.
 fn callback_response(cfg: &CallbackConfig) -> AuthResult<Response> {
     let token_origin = url::Url::parse(&cfg.token_url)
         .map_err(|e| {
             AuthError::ServerStateError(format!(
-                "Invalid FerrisKey token URL {:?}: {e}",
+                "Invalid identity provider token URL {:?}: {e}",
                 cfg.token_url
             ))
         })?
@@ -317,6 +317,17 @@ mod tests {
         assert!(!page.contains("__SSO_CONFIG__"));
     }
 
+    #[test]
+    fn callback_page_clears_the_query_before_redeeming_the_code() {
+        let page = render_callback_page(&callback_config("c0de"), "n");
+        let config = page.find("JSON.parse(").unwrap();
+        let clear = page
+            .find("history.replaceState(null, '', location.pathname + location.hash)")
+            .unwrap();
+        let redeem = page.find("fetch(c.token_url").unwrap();
+        assert!(config < clear && clear < redeem);
+    }
+
     #[tokio::test]
     async fn callback_page_runs_only_under_its_per_response_nonce() {
         let resp = callback_response(&callback_config("c0de")).unwrap();
@@ -331,6 +342,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(nonce.len() >= 16);
+        assert!(csp.contains(&format!("style-src 'nonce-{nonce}'")));
         assert!(csp.starts_with("default-src 'none';"));
         assert!(csp.contains("connect-src 'self' https://idp.example;"));
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)

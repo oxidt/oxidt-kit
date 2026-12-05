@@ -597,8 +597,7 @@ fn pkce_challenge(verifier: &str) -> String {
 
 // ── Authorization request / end-session URLs ─────────────────────────
 
-/// A fresh flow with `state`, `nonce` and the PKCE verifier minted, and no
-/// FerrisKey session yet.
+/// A fresh authorization flow with `state`, `nonce` and a PKCE verifier.
 pub(crate) fn new_flow() -> FerrisKeyFlow {
     FerrisKeyFlow {
         session_code: String::new(),
@@ -624,8 +623,9 @@ pub(crate) fn token_url(base: &str, realm: &str) -> String {
 }
 
 fn absolute(url: String) -> AuthResult<url::Url> {
-    url::Url::parse(&url)
-        .map_err(|e| AuthError::ServerStateError(format!("Invalid FerrisKey URL {url:?}: {e}")))
+    url::Url::parse(&url).map_err(|e| {
+        AuthError::ServerStateError(format!("Invalid identity provider URL {url:?}: {e}"))
+    })
 }
 
 /// The authorization request for `flow`: what `start_auth_flow` fetches

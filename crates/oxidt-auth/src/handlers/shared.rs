@@ -9,7 +9,7 @@ use tracing::{info, warn};
 /// Session key for storing the post-login redirect URL.
 pub(crate) const LOGIN_REDIRECT_URL_SESSION_KEY: &str = "login.redirect.url";
 
-/// User info extracted from OIDC userinfo or FerrisKey session.
+/// User info supplied by the login flow.
 #[derive(serde::Deserialize)]
 #[allow(dead_code)]
 pub struct AuthUserInfo {
@@ -19,8 +19,8 @@ pub struct AuthUserInfo {
     pub email: String,
     /// Whether ownership of `email` has been proven — by our own OTP, or by
     /// the IdP's `email_verified` claim. Gates the by-email account migration
-    /// in [`lookup_or_create_user`]: an unverified address must not be able to
-    /// claim an existing account.
+    /// (with [`AuthConfig::link_accounts_by_email`] on): an unverified address
+    /// must not be able to claim an existing account.
     #[serde(default)]
     pub email_verified: bool,
     pub picture: Option<String>,
@@ -106,22 +106,25 @@ pub fn is_valid_email(email: &str) -> bool {
         .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
 }
 
-/// Look up user by sub or email, migrate sub if needed, create if new.
-/// Shared between OIDC callback and Session API login flows.
+/// Look up a user by sub, or create one. An existing account under the same
+/// email is never re-keyed to this sub (the login is refused): the login
+/// flows decide that through [`AuthConfig::link_accounts_by_email`].
 pub async fn lookup_or_create_user(
     auth_state: &AuthState,
     info: &AuthUserInfo,
 ) -> AuthResult<AuthUser> {
-    lookup_or_admit_user(auth_state, info, None).await
+    lookup_or_admit_user(auth_state, info, false, None).await
 }
 
 /// [`lookup_or_create_user`], where a new account must also pass
 /// [`admit_new_oidc_account`] against `admit_with` when it is given. The
 /// decision sits in the branch that creates the account, so no earlier
 /// lookup can vouch for an account that is gone by the time it is created.
+/// `link_by_email` is [`AuthConfig::link_accounts_by_email`].
 pub(super) async fn lookup_or_admit_user(
     auth_state: &AuthState,
     info: &AuthUserInfo,
+    link_by_email: bool,
     admit_with: Option<&AuthConfig>,
 ) -> AuthResult<AuthUser> {
     // First try by OIDC subject ID (already migrated users)
@@ -139,7 +142,7 @@ pub(super) async fn lookup_or_admit_user(
         return Ok(user);
     }
 
-    // Try to find by email (IdP migration case, e.g. Auth0/Zitadel -> FerrisKey)
+    // Try to find by email when migrating between identity providers.
     let user_by_email = auth_state
         .user_store
         .get_user_by_email(&info.email)
@@ -163,9 +166,20 @@ pub(super) async fn lookup_or_admit_user(
                 "This email address has not been verified".to_string(),
             ));
         }
+        if !link_by_email {
+            warn!(
+                "Refusing to link user {} to sub {}: account linking by email is off",
+                existing_user.id, info.sub
+            );
+            return Err(AuthError::Unauthorized(
+                "An account with this email address already exists under another sign-in. \
+                 Ask an administrator to link it."
+                    .to_string(),
+            ));
+        }
 
         info!(
-            "Migrating user {} from old IdP to FerrisKey (updating sub)",
+            "Migrating user {} to the new identity provider (updating sub)",
             existing_user.id
         );
 
@@ -178,7 +192,7 @@ pub(super) async fn lookup_or_admit_user(
                 AuthError::ServerStateError("Failed to migrate user".to_string())
             })?;
 
-        info!("Successfully migrated user sub to FerrisKey");
+        info!("Successfully updated user sub for the new identity provider");
 
         return Ok(AuthUser {
             sub: info.sub.clone(),
@@ -366,8 +380,8 @@ fn registration_permitted(
 #[cfg(test)]
 pub(super) mod tests {
     use super::{
-        AuthConfig, AuthUserInfo, is_safe_redirect_url, is_valid_email, lookup_or_create_user,
-        registration_allowed, registration_permitted,
+        AuthConfig, AuthUserInfo, is_safe_redirect_url, is_valid_email, lookup_or_admit_user,
+        lookup_or_create_user, registration_allowed, registration_permitted,
     };
     use crate::error::{AuthError, AuthResult};
     use crate::state::AuthState;
@@ -384,6 +398,7 @@ pub(super) mod tests {
         pub(in crate::handlers) sub_updates: Mutex<Vec<(String, String)>>,
         pub(in crate::handlers) created: Mutex<Vec<NewAuthUser>>,
         pub(in crate::handlers) invited: bool,
+        pub(in crate::handlers) terms: Mutex<Option<(String, AuthTosAcceptance)>>,
         /// Found by sub on the first lookup only, as if deleted right after.
         pub(in crate::handlers) by_sub_once: Mutex<Option<AuthUser>>,
     }
@@ -423,7 +438,12 @@ pub(super) mod tests {
         async fn create_personal_organization(&self, _: &str, _: &str) -> AuthResult<()> {
             Ok(())
         }
-        async fn update_tos_acceptance(&self, _: &str, _: AuthTosAcceptance) -> AuthResult<()> {
+        async fn update_tos_acceptance(
+            &self,
+            id: &str,
+            terms: AuthTosAcceptance,
+        ) -> AuthResult<()> {
+            *self.terms.lock().unwrap() = Some((id.to_owned(), terms));
             Ok(())
         }
         async fn determine_post_login_redirect(&self, _: &str, d: &str) -> AuthResult<String> {
@@ -525,15 +545,36 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn verified_email_cannot_claim_an_existing_account_unless_linking_is_on() {
+        // A reassigned address must not inherit the previous holder's account.
+        let store = Arc::new(OneUserStore {
+            by_email: Some(victim()),
+            ..Default::default()
+        });
+
+        let result =
+            lookup_or_create_user(&state(store.clone()), &login_as("new-holder", true)).await;
+
+        assert!(matches!(result, Err(AuthError::Unauthorized(_))));
+        assert!(store.sub_updates.lock().unwrap().is_empty());
+        assert!(store.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn verified_email_migrates_the_existing_account() {
         let store = Arc::new(OneUserStore {
             by_email: Some(victim()),
             ..Default::default()
         });
 
-        let user = lookup_or_create_user(&state(store.clone()), &login_as("fk|victim", true))
-            .await
-            .unwrap();
+        let user = lookup_or_admit_user(
+            &state(store.clone()),
+            &login_as("fk|victim", true),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(user.id, "victim-id");
         assert_eq!(user.sub, "fk|victim");
