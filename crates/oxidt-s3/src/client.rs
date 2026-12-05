@@ -440,7 +440,18 @@ fn validate_key(key: &str) -> Result<()> {
             "key {key:?} must not start with '/'"
         )));
     }
+    if has_dot_segment(key) {
+        return Err(Error::InvalidArgument(format!(
+            "key {key:?} must not contain '.' or '..' segments"
+        )));
+    }
     Ok(())
+}
+
+/// URL parsing resolves `.` and `..` before the request is signed, so such a
+/// key would address an object outside `path_prefix`.
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|s| s == "." || s == "..")
 }
 
 /// Header values must be visible ASCII: the signer canonicalises bytes, and
@@ -526,6 +537,26 @@ mod tests {
         );
         assert!(matches!(c.object_url(""), Err(Error::InvalidArgument(_))));
         assert!(matches!(c.object_url("/x"), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn dot_segments_cannot_leave_the_prefix() {
+        let c = S3Client::new(
+            S3Config::new("us-east-1", "media", "AKIA", "secret")
+                .with_endpoint("https://s3.example.com")
+                .with_force_path_style(true)
+                .with_path_prefix("app"),
+        )
+        .unwrap();
+        for key in ["../other/x", "a/../../x", "./x", "a/.", ".."] {
+            assert!(
+                matches!(c.object_url(key), Err(Error::InvalidArgument(_))),
+                "{key}"
+            );
+        }
+        for key in [".hidden", "a..b/c", "a/.x"] {
+            assert!(c.object_url(key).is_ok(), "{key}");
+        }
     }
 
     #[test]

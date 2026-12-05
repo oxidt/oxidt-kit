@@ -128,6 +128,13 @@ impl S3Config {
         if secrecy::ExposeSecret::expose_secret(&self.secret_key).is_empty() {
             return Err(Error::InvalidConfig("secret_key is empty".into()));
         }
+        if let Some(prefix) = self.prefix()
+            && crate::client::has_dot_segment(prefix)
+        {
+            return Err(Error::InvalidConfig(
+                "path_prefix must not contain '.' or '..' segments".into(),
+            ));
+        }
         if let Some(base) = &self.public_url_base
             && base.trim_end_matches('/').is_empty()
         {
@@ -263,6 +270,10 @@ mod tests {
         ));
         assert!(matches!(
             S3Config::new("r", "b", "kë", "s").validate(),
+            Err(Error::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            config().with_path_prefix("app/..").validate(),
             Err(Error::InvalidConfig(_))
         ));
         assert!(matches!(

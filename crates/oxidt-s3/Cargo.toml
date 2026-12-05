@@ -1,6 +1,9 @@
 [package]
 name = "oxidt-s3"
-version = "0.1.0"
+# 0.1.1 refuses `.` and `..` segments in keys and `path_prefix`: URL parsing
+# resolved them before signing, so a key could address objects outside the
+# prefix.
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
