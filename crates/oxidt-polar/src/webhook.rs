@@ -62,6 +62,14 @@ pub fn normalize_polar_webhook_secret(secret: &str) -> String {
 /// }
 /// ```
 pub fn verify_webhook(secret: &str, headers: &HeaderMap, body: &[u8]) -> PolarResult<()> {
+    // A blank secret would become an empty HMAC key, which anyone can sign with.
+    if secret.trim().is_empty() {
+        tracing::error!("Polar webhook secret is empty; refusing to verify");
+        return Err(PolarError::WebhookVerification(
+            "webhook secret is empty".into(),
+        ));
+    }
+
     // Extract required headers
     let webhook_id = headers.get("webhook-id").and_then(|v| v.to_str().ok());
     let webhook_timestamp = headers
@@ -168,6 +176,28 @@ mod tests {
             .decode(encoded_part)
             .unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), "mysecret");
+    }
+
+    #[test]
+    fn verify_rejects_blank_secret_even_with_matching_signature() {
+        // A blank secret normalizes to an empty HMAC key, which anyone can sign with.
+        let body = b"{}";
+        let ts = chrono::Utc::now().timestamp();
+        let sig = standardwebhooks::Webhook::new("whsec_")
+            .unwrap()
+            .sign("msg_1", ts, body)
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("webhook-id", "msg_1".parse().unwrap());
+        headers.insert("webhook-timestamp", ts.to_string().parse().unwrap());
+        headers.insert("webhook-signature", sig.parse().unwrap());
+
+        for secret in ["", "  \n"] {
+            assert!(matches!(
+                verify_webhook(secret, &headers, body),
+                Err(PolarError::WebhookVerification(_))
+            ));
+        }
     }
 
     #[test]

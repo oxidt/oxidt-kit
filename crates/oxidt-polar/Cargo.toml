@@ -1,6 +1,9 @@
 [package]
 name = "oxidt-polar"
-version.workspace = true
+# Pinned ahead of the workspace version; tag and manifest must agree.
+# 0.1.1 refuses a blank webhook secret, which became an empty HMAC key that
+# anyone could sign with.
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
