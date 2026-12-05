@@ -139,6 +139,33 @@ pub struct Client<'a> {
 pub struct Registered<'a> {
     pub client_id: &'a str,
     pub client_secret: Option<&'a str>,
+    /// The provider's token endpoint, exactly as its metadata states it. The
+    /// secret is sent there (and to a revocation endpoint on the same origin),
+    /// so these credentials are used only when the discovered token endpoint
+    /// is this one: a server that names another authorization server never
+    /// receives them.
+    pub token_endpoint: &'a str,
+}
+
+/// Whether `registered` was issued by the authorization server discovered
+/// for this resource: its token endpoint, and a revocation endpoint (which
+/// also receives the secret) on that endpoint's origin.
+fn issued_here(registered: &Registered<'_>, metadata: &AuthorizationMetadata) -> bool {
+    if registered.token_endpoint != metadata.token_endpoint {
+        return false;
+    }
+    let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
+    match metadata
+        .additional_fields
+        .get("revocation_endpoint")
+        .map(Value::as_str)
+    {
+        None => true,
+        Some(Some(revocation)) => {
+            origin(revocation).is_some() && origin(revocation) == origin(registered.token_endpoint)
+        }
+        Some(None) => false,
+    }
 }
 
 /// The document to serve at [`Client::metadata_url`].
@@ -264,6 +291,9 @@ async fn prepare(
         == Some(true);
     let config = match (client.registered, client.metadata_url) {
         (Some(registered), _) => {
+            if !issued_here(&registered, &metadata) {
+                return Err(Error::Issuer);
+            }
             let config = OAuthClientConfig::new(registered.client_id, client.redirect_uri)
                 .with_scopes(scopes.clone())
                 .with_application_type("web");
@@ -557,6 +587,41 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
+
+    #[test]
+    fn preregistered_credentials_go_only_to_their_own_token_endpoint() {
+        let registered = Registered {
+            client_id: "app",
+            client_secret: Some("s3cret"),
+            token_endpoint: "https://auth.example.com/oauth/token",
+        };
+        let metadata = |token: &str, revocation: Option<&str>| {
+            let mut m: AuthorizationMetadata = serde_json::from_value(json!({
+                "authorization_endpoint": "https://auth.example.com/oauth/authorize",
+                "token_endpoint": token,
+            }))
+            .unwrap();
+            if let Some(r) = revocation {
+                m.additional_fields
+                    .insert("revocation_endpoint".into(), json!(r));
+            }
+            m
+        };
+        let ours = "https://auth.example.com/oauth/token";
+        assert!(issued_here(&registered, &metadata(ours, None)));
+        assert!(issued_here(
+            &registered,
+            &metadata(ours, Some("https://auth.example.com/oauth/revoke"))
+        ));
+        assert!(!issued_here(
+            &registered,
+            &metadata(ours, Some("https://evil.example.net/revoke"))
+        ));
+        assert!(!issued_here(
+            &registered,
+            &metadata("https://evil.example.net/oauth/token", None)
+        ));
+    }
 
     const APP: Client<'static> = Client {
         name: "Test app",
