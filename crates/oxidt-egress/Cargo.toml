@@ -1,6 +1,8 @@
 [package]
 name = "oxidt-egress"
-version = "0.1.0"
+# 0.1.1: a pinned client resolves no host but the pinned one, so a request
+# to another name fails instead of reaching an unchecked address.
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
