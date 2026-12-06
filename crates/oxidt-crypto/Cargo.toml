@@ -14,3 +14,6 @@ rand = "0.9"
 argon2 = "0.5"
 aes-gcm = "0.10"
 sha2 = "0.10"
+
+[dev-dependencies]
+ephyra = "0.0.1"

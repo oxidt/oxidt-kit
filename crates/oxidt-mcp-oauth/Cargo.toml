@@ -14,3 +14,6 @@ thiserror = { workspace = true }
 url = "2.5"
 # PKCE S256 verification, constant-time. Not reimplemented here.
 oxidt-crypto = { path = "../oxidt-crypto", version = "0.1" }
+
+[dev-dependencies]
+ephyra = "0.0.1"

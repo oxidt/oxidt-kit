@@ -612,3 +612,51 @@ mod tests {
         assert_send_sync::<S3Client>();
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+
+    /// Keys with what could step out of `path_prefix`: dot segments, written
+    /// plainly, percent-encoded or with backslashes, and doubled slashes.
+    fn key(g: &mut ephyra::Source) -> String {
+        (0..g.int(1usize..=6))
+            .map(|_| {
+                *g.pick(&[
+                    "a", "/", ".", "..", "%2e", "%2E%2e", "\\", "ü", " ", "?", "#", "//",
+                ])
+            })
+            .collect()
+    }
+
+    /// "a key would address an object outside `path_prefix`" never: whatever
+    /// the key, an accepted one stays under the bucket and its prefix, in the
+    /// signed URL and the public one alike.
+    #[test]
+    fn a_key_never_leaves_its_prefix() {
+        let c = S3Client::new(
+            S3Config::new("us-east-1", "media", "AKIA", "secret")
+                .with_endpoint("http://localhost:9100")
+                .with_force_path_style(true)
+                .with_path_prefix("app"),
+        )
+        .unwrap();
+        let config = ephyra::Config::default().name("s3_prefix").tests(20_000);
+        ephyra::check(&config, key, |key: String| {
+            let Ok(signed) = c.object_url(&key) else {
+                return;
+            };
+            assert!(
+                signed.path().starts_with("/media/app/"),
+                "{key:?} -> {signed}"
+            );
+            assert!(
+                signed.query().is_none() && signed.fragment().is_none(),
+                "{key:?} -> {signed}"
+            );
+            let public = Url::parse(&c.public_url(&key)).unwrap();
+            assert_eq!(public.path(), signed.path(), "{key:?}");
+        })
+        .assert_passed();
+    }
+}
