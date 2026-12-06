@@ -9,3 +9,6 @@ description = "Framework-independent capability and permission model for embedde
 
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+ephyra = "0.0.1"
