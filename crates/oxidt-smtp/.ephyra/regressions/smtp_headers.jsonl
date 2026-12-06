@@ -1,0 +1,1 @@
+{"name":"smtp_headers","seed":11893075958735464249,"iteration":0,"debug":"Email { to: Mailbox { name: Some(\"=?utf-8?q?ü\\na \"), email: Address { serialized: \"to@example.com\", at_start: 2 } }, subject: \" =?utf-8?q?=?utf-8?q?\", body: \"<p>hi</p>\", attachments: [], list_unsubscribe: Some(\"\\r\") }","shrunk":null,"created":1796569391}

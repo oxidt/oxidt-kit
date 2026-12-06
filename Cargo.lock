@@ -3165,6 +3165,7 @@ dependencies = [
 name = "oxidt-agent-core"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "thiserror 2.0.20",
 ]
 
@@ -3398,8 +3399,9 @@ dependencies = [
 
 [[package]]
 name = "oxidt-smtp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "ephyra",
  "lettre",
  "secrecy",
  "serde",

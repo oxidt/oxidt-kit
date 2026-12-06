@@ -1,6 +1,6 @@
 [package]
 name = "oxidt-smtp"
-version.workspace = true
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -30,4 +30,5 @@ tokio = { version = "1", features = ["time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ephyra = "0.0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

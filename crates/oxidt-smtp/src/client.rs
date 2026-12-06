@@ -2,7 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use lettre::message::header::{HeaderName, HeaderValue};
-use lettre::message::{Attachment, MultiPart};
+use lettre::message::{Attachment, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, SmtpTransport, Tokio1Executor, Transport,
@@ -35,10 +35,12 @@ fn build_message(email: Email, from: &str) -> Result<Message> {
     }
 
     let from = from.parse()?;
-    let mut builder = Message::builder()
-        .from(from)
-        .to(email.to)
-        .subject(email.subject);
+    // lettre panics on a display name with a line break followed by text.
+    let to = Mailbox::new(
+        email.to.name.map(|name| name.replace(['\r', '\n'], " ")),
+        email.to.email,
+    );
+    let mut builder = Message::builder().from(from).to(to).subject(email.subject);
 
     // Bulk mail carries a one-click unsubscribe so it lands under the
     // Gmail/Yahoo bulk-sender rules; transactional mail leaves it off.
@@ -249,4 +251,80 @@ pub async fn send_email_with(config: &SmtpConfig, email: Email) -> Result<()> {
     let transport = build_async_transport(config)?;
     transport.send(message).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use crate::types::EmailAttachment;
+
+    /// Text from a caller, with line breaks and a header ready to slip in.
+    fn text(g: &mut ephyra::Source) -> String {
+        (0..g.int(0usize..=8))
+            .map(|_| {
+                *g.pick(&[
+                    "a",
+                    " ",
+                    "\r\n",
+                    "\n",
+                    "\r",
+                    "\r\n\t",
+                    "X-Injected: 1",
+                    ":",
+                    "\"",
+                    ";",
+                    "ü",
+                    "=?utf-8?q?",
+                    "<https://x.test/u>",
+                    "a-long-word-to-make-the-line-fold-somewhere-past-seventy-eight-chars",
+                ])
+            })
+            .collect()
+    }
+
+    fn email(g: &mut ephyra::Source) -> Email {
+        let name = g.bool_with(0.5).then(|| text(g));
+        let to = Mailbox::new(name, "to@example.com".parse().unwrap());
+        let mut builder = Email::builder(to)
+            .subject(text(g))
+            .body(g.pick(&["<p>hi</p>", "plain"]).to_string());
+        if g.bool_with(0.5) {
+            builder = builder.list_unsubscribe(text(g));
+        }
+        for _ in 0..g.int(0usize..=2) {
+            let content_type = if g.bool_with(0.8) {
+                "application/pdf".to_string()
+            } else {
+                text(g)
+            };
+            builder = builder.attachment(EmailAttachment {
+                filename: text(g),
+                content_type,
+                data: vec![1, 2, 3],
+            });
+        }
+        builder.build()
+    }
+
+    /// "a caller's text adds a header" never: whatever the subject, recipient
+    /// name, unsubscribe value or attachment name holds, every line of the
+    /// message that looks like a header was written by us.
+    #[test]
+    fn no_text_adds_a_header() {
+        let config = ephyra::Config::default().name("smtp_headers").tests(20_000);
+        ephyra::check(&config, email, |email: Email| {
+            let Ok(message) = build_message(email.clone(), "Sender <from@example.com>") else {
+                return;
+            };
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            for line in raw.split("\r\n") {
+                assert!(
+                    !line.contains('\r') && !line.contains('\n'),
+                    "bare line break in {line:?}\n{raw}"
+                );
+                assert!(!line.starts_with("X-Injected"), "{email:?}\n{raw}");
+            }
+        })
+        .assert_passed();
+    }
 }
