@@ -61,7 +61,11 @@ pub async fn ferriskey_login_page(
             data-start=(start)
         >
             if embed {
-                steps(redirect_url: redirect_url, captcha: captcha, open_registration: open_registration)
+                steps(
+                    redirect_url: redirect_url,
+                    captcha: captcha,
+                    open_registration: open_registration
+                )
             } else {
                 <div class="card w-full max-w-md bg-base-100 shadow-xl">
                     <div class="card-body">
@@ -73,7 +77,11 @@ pub async fn ferriskey_login_page(
                                 </p>
                             }
                         </div>
-                        steps(redirect_url: redirect_url, captcha: captcha, open_registration: open_registration)
+                        steps(
+                            redirect_url: redirect_url,
+                            captcha: captcha,
+                            open_registration: open_registration
+                        )
                     </div>
                 </div>
             }
