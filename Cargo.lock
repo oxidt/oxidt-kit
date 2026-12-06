@@ -1592,6 +1592,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ephyra"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd1a1caa1aec3df700ce0d4d791f725cbea8db09c6df739f1768c84bf3f44d67"
+dependencies = [
+ "ephyra-macros",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ephyra-macros"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f9ccd9870afa5da6d9450ec5d7a1f5815cc4ef27c06b12cb8e0726796d5c9f9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3200,9 +3224,10 @@ dependencies = [
 
 [[package]]
 name = "oxidt-caldav"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
+ "ephyra",
  "icalendar",
  "oxidt-egress",
  "reqwest 0.13.4",
@@ -3219,6 +3244,7 @@ name = "oxidt-creem"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ephyra",
  "hex",
  "hmac",
  "reqwest 0.13.4",
@@ -3239,6 +3265,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
+ "ephyra",
  "rand 0.9.5",
  "sha2 0.10.9",
  "thiserror 2.0.20",
@@ -3248,6 +3275,7 @@ dependencies = [
 name = "oxidt-egress"
 version = "0.1.1"
 dependencies = [
+ "ephyra",
  "reqwest 0.13.4",
  "thiserror 2.0.20",
  "tokio",
@@ -3307,6 +3335,7 @@ dependencies = [
 name = "oxidt-mcp-oauth"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "oxidt-crypto",
  "serde",
  "serde_json",
@@ -3352,6 +3381,7 @@ version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "ephyra",
  "hex",
  "hmac",
  "md5",
@@ -3382,6 +3412,7 @@ dependencies = [
 name = "oxidt-stripe"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "hex",
  "hmac",
  "reqwest 0.13.4",

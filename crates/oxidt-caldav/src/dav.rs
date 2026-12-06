@@ -145,10 +145,15 @@ pub async fn delete(account: &Account, url: &Url, etag: Option<&str>) -> Result<
 
 /// `{collection}/{uid}.ics`, tolerating a collection URL with or without its
 /// trailing slash — people paste both, and a doubled slash names a different
-/// resource.
+/// resource. The uid is one path segment, percent-encoded: a `/`, `..`, `?`
+/// or `#` in it never names a resource outside the collection.
 pub fn resource_url(collection: &Url, uid: &str) -> Result<Url, Error> {
-    let trimmed = collection.as_str().trim_end_matches('/');
-    Url::parse(&format!("{trimmed}/{uid}.ics")).map_err(|_| Error::Url)
+    let mut url = collection.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::Url)?
+        .pop_if_empty()
+        .push(&format!("{uid}.ics"));
+    Ok(url)
 }
 
 /// Check that `url` is a WebDAV collection the account can reach — a folder to
