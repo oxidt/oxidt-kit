@@ -234,6 +234,7 @@ subtle = "2.6.1"
 # store, the way concurrent requests carrying one cookie do in production.
 tower-sessions = { version = "0.14", features = ["memory-store"] }
 tokio = { version = "1", features = ["macros", "rt"] }
+ephyra = "0.0.1"
 # The Topcoat test serves the auth session through a real Topcoat router.
 topcoat = { version = "0.12.1", default-features = false, features = ["router", "tower", "view"] }
 

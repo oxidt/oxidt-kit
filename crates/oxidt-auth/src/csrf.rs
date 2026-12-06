@@ -146,3 +146,87 @@ mod tests {
         assert!(!origin_matches_base_url("null", "https://seggwat.com"));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+
+    /// An Origin or Referer from its parts: what it is spelled as, and the
+    /// scheme, host and port a browser would mean by it.
+    #[derive(Clone, Debug)]
+    struct Origin {
+        text: String,
+        scheme: String,
+        host: String,
+        port: Option<u16>,
+    }
+
+    fn origin(g: &mut ephyra::Source) -> Origin {
+        let scheme = *g.pick(&["https", "http", "HTTPS", "wss", ""]);
+        let userinfo = *g.pick(&["", "u@", "app.test@", "localhost:8080@", "u:p@"]);
+        let host = *g.pick(&[
+            "app.test",
+            "APP.Test",
+            "app.test.",
+            "evil.test",
+            "app.test.evil.test",
+            "evilapp.test",
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "[::1]",
+        ]);
+        let (port_text, port) = *g.pick(&[
+            ("", None),
+            (":443", Some(443)),
+            (":80", Some(80)),
+            (":8080", Some(8080)),
+            (":08080", Some(8080)),
+            (":9090", Some(9090)),
+            (":99999", Some(0)),
+        ]);
+        let tail = *g.pick(&[
+            "",
+            "/",
+            "/auth/login?x=1",
+            "#app.test",
+            "/@app.test",
+            "\\@app.test",
+        ]);
+        let default = match scheme.to_ascii_lowercase().as_str() {
+            "https" | "wss" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
+        Origin {
+            text: format!("{scheme}://{userinfo}{host}{port_text}{tail}"),
+            scheme: scheme.to_ascii_lowercase(),
+            host: host.to_ascii_lowercase(),
+            port: port.or(default),
+        }
+    }
+
+    /// "a request from another site passes" never: an Origin or Referer
+    /// passes exactly when its scheme, host and port, as a browser reads
+    /// them, are the base URL's; userinfo, paths, fragments, case and
+    /// default ports change nothing, and an impossible port never passes.
+    #[test]
+    fn only_the_base_urls_own_origin_passes() {
+        let config = ephyra::Config::default().name("csrf_origin").tests(20_000);
+        let bases = [
+            ("https://app.test", "https", "app.test", 443),
+            ("http://localhost:8080", "http", "localhost", 8080),
+        ];
+        ephyra::check(&config, origin, |o: Origin| {
+            for (base, scheme, host, port) in bases {
+                let expected = o.scheme == scheme && o.host == host && o.port == Some(port);
+                assert_eq!(
+                    origin_matches_base_url(&o.text, base),
+                    expected,
+                    "{o:?} against {base}"
+                );
+            }
+        })
+        .assert_passed();
+    }
+}

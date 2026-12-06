@@ -3191,6 +3191,7 @@ dependencies = [
  "chrono",
  "ciborium",
  "dioxus",
+ "ephyra",
  "gloo-timers 0.4.0",
  "governor",
  "js-sys",
@@ -3219,6 +3220,7 @@ dependencies = [
 name = "oxidt-billing"
 version = "0.2.0"
 dependencies = [
+ "ephyra",
  "serde",
  "serde_json",
 ]
