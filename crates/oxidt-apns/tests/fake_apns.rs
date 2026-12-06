@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Json, Router,
     body::Bytes,
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::IntoResponse,
 };
 use oxidt_apns::{Answer, Apns};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 const PHONE: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
 const GONE: &str = "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf";
+const MOVED: &str = "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
 
 /// A throwaway P-256 key made for these tests only; it signs nothing real.
 const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----
@@ -37,6 +38,9 @@ async fn fake() -> (Apns, Seen) {
             if token == GONE {
                 let gone = json!({"reason": "Unregistered", "timestamp": 1});
                 (StatusCode::GONE, Json(gone)).into_response()
+            } else if token == MOVED {
+                let to = format!("/3/device/{PHONE}");
+                (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response()
             } else {
                 StatusCode::OK.into_response()
             }
@@ -94,4 +98,11 @@ async fn an_unreachable_apple_or_an_unreadable_key_is_said() {
     let apns = Apns::new("http://127.0.0.1:1", TEST_KEY, "K", "T", "app.example.ios").unwrap();
     assert_eq!(apns.wake(PHONE).await, Answer::Failed);
     assert!(Apns::new("http://127.0.0.1:1", "not a key", "K", "T", "t").is_err());
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    let (apns, seen) = fake().await;
+    assert_eq!(apns.alert(MOVED, "Laundry", None).await, Answer::Failed);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

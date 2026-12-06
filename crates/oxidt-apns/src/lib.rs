@@ -58,8 +58,11 @@ impl Apns {
         team_id: &str,
         topic: &str,
     ) -> Result<Self, InvalidKey> {
+        // A redirect would carry the push, its text and the bearer token,
+        // to whatever host it names: Apple never sends one.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| InvalidKey)?;
         Ok(Self {

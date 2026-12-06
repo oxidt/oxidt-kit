@@ -1,6 +1,9 @@
 [package]
 name = "oxidt-apns"
-version.workspace = true
+# Pinned ahead of the workspace version; tag and manifest must agree.
+# 0.1.1 follows no redirect, which would carry a push and its text to
+# whatever host it named.
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
