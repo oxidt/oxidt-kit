@@ -1,5 +1,6 @@
 //! HTTP handlers for authentication flows.
 
+mod backchannel;
 mod otp;
 mod session_auth;
 mod shared;
@@ -18,6 +19,8 @@ mod passkey_enroll;
 #[cfg(feature = "passkey-rp")]
 pub use passkey_enroll::{passkey_enroll_options, passkey_enroll_verify};
 
+pub(crate) use backchannel::BACKCHANNEL_LOGOUT_PATH;
+pub use backchannel::backchannel_logout;
 pub use session_auth::*;
 pub use shared::{
     AuthUserInfo, determine_post_login_redirect, is_valid_email, lookup_or_create_user,

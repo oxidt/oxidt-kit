@@ -401,6 +401,12 @@ pub(super) mod tests {
         pub(in crate::handlers) terms: Mutex<Option<(String, AuthTosAcceptance)>>,
         /// Found by sub on the first lookup only, as if deleted right after.
         pub(in crate::handlers) by_sub_once: Mutex<Option<AuthUser>>,
+        /// Records back-channel logouts (else the trait's default, `501`).
+        pub(in crate::handlers) backchannel: bool,
+        /// The issuer sids recorded as ended.
+        pub(in crate::handlers) ended_sids: Mutex<Vec<String>>,
+        /// `sso_session_ended` fails, as with the database down.
+        pub(in crate::handlers) ended_check_fails: bool,
     }
 
     #[async_trait::async_trait]
@@ -451,6 +457,19 @@ pub(super) mod tests {
         }
         async fn is_invited(&self, _: &str) -> AuthResult<bool> {
             Ok(self.invited)
+        }
+        async fn end_sso_session(&self, sid: &str) -> AuthResult<()> {
+            if !self.backchannel {
+                return Err(AuthError::NotImplemented("no".to_string()));
+            }
+            self.ended_sids.lock().unwrap().push(sid.to_string());
+            Ok(())
+        }
+        async fn sso_session_ended(&self, sid: &str) -> AuthResult<bool> {
+            if self.ended_check_fails {
+                return Err(AuthError::ServerStateError("database down".to_string()));
+            }
+            Ok(self.ended_sids.lock().unwrap().iter().any(|s| s == sid))
         }
     }
 

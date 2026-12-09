@@ -26,6 +26,12 @@ pub enum AuthError {
     #[error("ServerStateError: {0}")]
     ServerStateError(String),
 
+    /// Something the app has not implemented, such as recording a
+    /// back-channel logout ([`crate::AuthUserStore::end_sso_session`]).
+    /// Answered `501 Not Implemented` with the message.
+    #[error("{0}")]
+    NotImplemented(String),
+
     #[error("AuthSessionLayerNotFound: {0}")]
     AuthSessionLayerNotFound(String),
 
@@ -74,6 +80,7 @@ impl axum::response::IntoResponse for AuthError {
             AuthError::ServiceUnavailable(msg) => {
                 (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
             }
+            AuthError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg).into_response(),
             AuthError::ServerStateError(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Server configuration error",

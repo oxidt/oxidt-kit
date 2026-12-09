@@ -248,7 +248,9 @@ async fn exchange_and_resolve(
     let id_token = tokens
         .id_token
         .ok_or_else(|| AuthError::ServerStateError("FerrisKey returned no id_token".to_string()))?;
-    resolve_id_token(jwks, flow, &id_token).await
+    resolve_id_token(jwks, flow, &id_token)
+        .await
+        .map(|(info, _sid)| info)
 }
 
 /// Validate an id_token against JWKS and bind it to `flow` through the nonce.
@@ -259,11 +261,13 @@ async fn exchange_and_resolve(
 /// (stored by an older release) is refused too, and the user starts over. In
 /// SSO mode the id_token arrives from the browser, so this is the only binding
 /// there is.
+///
+/// Also returns the token's `sid`, the issuer session it was issued in.
 pub(super) async fn resolve_id_token(
     jwks: &crate::jwt::JwksCache,
     flow: &FerrisKeyFlow,
     id_token: &str,
-) -> AuthResult<AuthUserInfo> {
+) -> AuthResult<(AuthUserInfo, Option<String>)> {
     let claims = jwks.validate_token(id_token).await.map_err(|e| {
         AuthError::ServerStateError(format!(
             "Failed to validate identity provider id_token: {e}"
@@ -295,15 +299,19 @@ pub(super) async fn resolve_id_token(
         AuthError::ServerStateError("Identity provider id_token has no email claim".to_string())
     })?;
 
-    Ok(AuthUserInfo {
-        sub: claims.sub,
-        nickname: None,
-        name: None,
-        email,
-        email_verified: claims.email_verified.unwrap_or(false),
-        picture: None,
-        preferred_username: None,
-    })
+    let sid = claims.sid.filter(|s| !s.is_empty());
+    Ok((
+        AuthUserInfo {
+            sub: claims.sub,
+            nickname: None,
+            name: None,
+            email,
+            email_verified: claims.email_verified.unwrap_or(false),
+            picture: None,
+            preferred_username: None,
+        },
+        sid,
+    ))
 }
 
 // ── POST /auth/session/start ────────────────────────────────────────

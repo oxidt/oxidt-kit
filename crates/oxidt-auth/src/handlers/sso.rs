@@ -215,8 +215,15 @@ pub async fn sso_complete(
     Json(req): Json<SsoCompleteRequest>,
 ) -> AuthResult<Json<VerifyResponse>> {
     let flow = load_flow(&session).await?;
-    let info = resolve_id_token(&auth_state.jwks_cache, &flow, &req.id_token).await?;
+    let (info, sid) = resolve_id_token(&auth_state.jwks_cache, &flow, &req.id_token).await?;
     let result = finalize_login(&auth_state, &auth_config, &session, &info).await?;
+    // The issuer session this login belongs to, for back-channel logout
+    // (`sso_session_guard`). Only a generic issuer has that endpoint here.
+    if let Some(sid) = sid.filter(|_| auth_state.jwks_cache.is_oidc()) {
+        session
+            .insert(crate::session::SSO_SID_SESSION_KEY, sid)
+            .await?;
+    }
     let redirect_url = if result.needs_tos_acceptance {
         tos_redirect_url(&auth_config.login_page_url)
     } else {

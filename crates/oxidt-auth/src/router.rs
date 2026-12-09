@@ -32,6 +32,8 @@ const AUTH_BODY_LIMIT: usize = 64 * 1024;
 /// - `GET /auth/sso/start` — Browser-redirect login (only with `sso_enabled`)
 /// - `GET /auth/callback` — OIDC redirect target (only with `sso_enabled`)
 /// - `POST /auth/sso/complete` — Finish a browser-redirect login (only with `sso_enabled`)
+/// - `POST /auth/backchannel-logout` — the issuer ended a session (generic OIDC
+///   issuer only; no CSRF check or rate limit, see `sso_session_guard`)
 ///
 /// With a generic OIDC issuer (`AuthState::jwks_cache` built by
 /// `JwksCache::oidc`) only logout, accept-tos, the three SSO routes and the
@@ -125,7 +127,22 @@ pub fn auth_router(auth_config: AuthConfig, auth_state: AuthState) -> Router {
         router
     };
 
-    router
+    // Back-channel logout, for a generic issuer only. Kept out of the CSRF
+    // check and the per-IP rate limit below on purpose: the issuer posts it
+    // server to server, with no Origin, Referer or cookie, and many of them
+    // at once when it ends a user's sessions. The signed logout token is the
+    // authentication; merged after the layers so they do not wrap it.
+    let backchannel = generic_oidc.then(|| {
+        Router::new()
+            .route(
+                handlers::BACKCHANNEL_LOGOUT_PATH,
+                post(handlers::backchannel_logout),
+            )
+            .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
+            .layer(Extension(auth_state.clone()))
+    });
+
+    let router = router
         // NOTE: axum applies the LAST `.layer()` outermost, so these run in the
         // reverse of the order written — CSRF first, then rate limiting.
         //
@@ -142,7 +159,11 @@ pub fn auth_router(auth_config: AuthConfig, auth_state: AuthState) -> Router {
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         // AuthConfig and AuthState available to all handlers via Extension
         .layer(Extension(auth_config))
-        .layer(Extension(auth_state))
+        .layer(Extension(auth_state));
+    match backchannel {
+        Some(backchannel) => router.merge(backchannel),
+        None => router,
+    }
 }
 
 /// Builds a Router for the self-owned login flow — no identity provider, no

@@ -366,11 +366,15 @@ async fn app_with_sessions(
         jwks_cache: Arc::new(jwks),
         ..state(store)
     };
-    let router = crate::auth_router(config, auth_state)
+    let router = crate::auth_router(config, auth_state.clone())
         .route(
             "/builds",
             get(|user: crate::UserSession| async move { user.data().map(|data| data.email) }),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            crate::sso_session_guard,
+        ))
         .layer(SessionManagerLayer::new(sessions).with_secure(false));
     tokio::spawn(async move {
         axum::serve(
@@ -807,4 +811,217 @@ async fn a_verified_email_links_an_existing_account_only_when_the_app_allows_it(
         assert_eq!(store.sub_updates.lock().unwrap().len(), usize::from(link));
         assert!(store.created.lock().unwrap().is_empty());
     }
+}
+
+// ── Back-channel logout ─────────────────────────────────────────────
+
+fn logout_claims(issuer: &str, sid: &str) -> Value {
+    json!({
+        "iss": issuer,
+        "aud": CLIENT_ID,
+        "iat": now(),
+        "exp": now() + 120,
+        "jti": "jti-1",
+        "sub": "sso|ann",
+        "sid": sid,
+        "events": { crate::jwt::BACKCHANNEL_LOGOUT_EVENT: {} },
+    })
+}
+
+fn sign_logout(claims: &Value) -> String {
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(KID.to_string());
+    header.typ = Some("logout+jwt".to_string());
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(PRIVATE_KEY).unwrap();
+    jsonwebtoken::encode(&header, claims, &key).unwrap()
+}
+
+/// The issuer's post: a form, no cookie, no Origin or Referer.
+async fn post_logout_token(app: &str, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{app}/auth/backchannel-logout"))
+        .form(&[("logout_token", token)])
+        .send()
+        .await
+        .unwrap()
+}
+
+fn backchannel_store() -> Arc<OneUserStore> {
+    Arc::new(OneUserStore {
+        backchannel: true,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn a_backchannel_logout_signs_out_the_browsers_of_that_issuer_session() {
+    let issuer = mock_issuer(None).await;
+    let store = backchannel_store();
+    let mut browser = app(&issuer, store.clone()).await;
+    let (status, _) = complete_with(&mut browser, &issuer, |c| c["sid"] = json!("idp-1")).await;
+    assert_eq!(status, 200);
+    assert_eq!(browser.get("/builds").await.status(), 200);
+
+    // Another issuer session ends: this browser stays signed in.
+    let resp =
+        post_logout_token(&browser.app, &sign_logout(&logout_claims(&issuer, "idp-2"))).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(browser.get("/builds").await.status(), 200);
+
+    let resp =
+        post_logout_token(&browser.app, &sign_logout(&logout_claims(&issuer, "idp-1"))).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    assert_eq!(*store.ended_sids.lock().unwrap(), ["idp-2", "idp-1"]);
+    assert_eq!(browser.get("/builds").await.status(), 401);
+
+    // Signing in again opens a session under the new issuer session.
+    let (status, _) = complete_with(&mut browser, &issuer, |c| c["sid"] = json!("idp-3")).await;
+    assert_eq!(status, 200);
+    assert_eq!(browser.get("/builds").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_session_without_an_issuer_sid_is_never_checked() {
+    let issuer = mock_issuer(None).await;
+    let store = Arc::new(OneUserStore {
+        backchannel: true,
+        ended_check_fails: true,
+        ..Default::default()
+    });
+    let mut browser = app(&issuer, store.clone()).await;
+    let (status, _) = complete_with(&mut browser, &issuer, |_| {}).await;
+    assert_eq!(status, 200);
+    assert_eq!(browser.get("/builds").await.status(), 200);
+}
+
+#[tokio::test]
+async fn the_guard_signs_out_when_the_store_cannot_answer() {
+    let issuer = mock_issuer(None).await;
+    let store = Arc::new(OneUserStore {
+        backchannel: true,
+        ended_check_fails: true,
+        ..Default::default()
+    });
+    let mut browser = app(&issuer, store).await;
+    let (status, _) = complete_with(&mut browser, &issuer, |c| c["sid"] = json!("idp-1")).await;
+    assert_eq!(status, 200);
+    assert_eq!(browser.get("/builds").await.status(), 401);
+}
+
+#[tokio::test]
+async fn invalid_logout_tokens_are_refused() {
+    let issuer = mock_issuer(None).await;
+    let store = backchannel_store();
+    let browser = app(&issuer, store.clone()).await;
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut c = logout_claims(&issuer, "idp-1");
+        f(&mut c);
+        sign_logout(&c)
+    };
+    let id_token = {
+        let mut c = claims(&issuer, "n");
+        c["sid"] = json!("idp-1");
+        sign(&c)
+    };
+    let cases = [
+        ("an id_token", id_token),
+        ("type JWT", sign(&logout_claims(&issuer, "idp-1"))),
+        (
+            "no events",
+            edit(&|c| {
+                c.as_object_mut()
+                    .unwrap()
+                    .remove("events")
+                    .map(drop)
+                    .unwrap()
+            }),
+        ),
+        (
+            "another event",
+            edit(&|c| c["events"] = json!({ "urn:other": {} })),
+        ),
+        ("a nonce", edit(&|c| c["nonce"] = json!("n"))),
+        (
+            "no sid",
+            edit(&|c| c.as_object_mut().unwrap().remove("sid").map(drop).unwrap()),
+        ),
+        (
+            "no jti",
+            edit(&|c| c.as_object_mut().unwrap().remove("jti").map(drop).unwrap()),
+        ),
+        (
+            "another audience",
+            edit(&|c| c["aud"] = json!("another-app")),
+        ),
+        (
+            "another issuer",
+            edit(&|c| c["iss"] = json!("https://evil.example")),
+        ),
+        ("expired", edit(&|c| c["exp"] = json!(now() - 600))),
+        ("issued long ago", edit(&|c| c["iat"] = json!(now() - 3600))),
+        (
+            "issued in the future",
+            edit(&|c| c["iat"] = json!(now() + 3600)),
+        ),
+        ("not a JWT", "garbage".to_string()),
+    ];
+    for (what, token) in cases {
+        let resp = post_logout_token(&browser.app, &token).await;
+        assert_eq!(resp.status(), 400, "{what}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap(),
+            json!({ "error": "invalid_request" }),
+            "{what}"
+        );
+    }
+    let missing = reqwest::Client::new()
+        .post(format!("{}/auth/backchannel-logout", browser.app))
+        .form(&[("token", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 400);
+    assert!(store.ended_sids.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_issuer_is_neither_csrf_checked_nor_rate_limited() {
+    let issuer = mock_issuer(None).await;
+    let store = backchannel_store();
+    let browser = app(&issuer, store.clone()).await;
+    // Beyond the per-IP auth budget of 20 a minute.
+    for i in 0..30 {
+        let token = sign_logout(&logout_claims(&issuer, &format!("idp-{i}")));
+        assert_eq!(post_logout_token(&browser.app, &token).await.status(), 200);
+    }
+    assert_eq!(store.ended_sids.lock().unwrap().len(), 30);
+}
+
+#[tokio::test]
+async fn an_app_that_does_not_record_logouts_answers_501() {
+    let issuer = mock_issuer(None).await;
+    let browser = app(&issuer, Arc::default()).await;
+    let token = sign_logout(&logout_claims(&issuer, "idp-1"));
+    let resp = post_logout_token(&browser.app, &token).await;
+    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn ferriskey_mode_has_no_backchannel_endpoint() {
+    let idp = mock_issuer(None).await;
+    let browser = ferriskey_app(&idp, true).await;
+    let token = sign_logout(&logout_claims(&format!("{idp}/realms/r"), "idp-1"));
+    // Same-origin, so the CSRF layer that wraps the fallback lets it through.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/auth/backchannel-logout", browser.app))
+        .header("origin", &browser.app)
+        .form(&[("logout_token", &token)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let cache = JwksCache::new(&idp, &idp, "r", CLIENT_ID);
+    assert!(cache.validate_logout_token(&token).await.is_err());
 }

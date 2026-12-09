@@ -104,6 +104,7 @@ POST /auth/dev-login                     debug builds only
 GET  /auth/sso/start?next=               SSO mode only, see below
 GET  /auth/callback
 POST /auth/sso/complete
+POST /auth/backchannel-logout            generic OIDC issuer only, see below
 ```
 
 ## SSO mode (browser redirect)
@@ -188,7 +189,8 @@ until it is back). The document's `issuer` must equal `SSO_ISSUER_URL` (a
 trailing `/` aside). The `ferriskey_*` fields and `sso_enabled` are not read.
 
 - mounted: `/auth/sso/start`, `/auth/callback`, `/auth/sso/complete`,
-  `/auth/logout`, `/auth/session/accept-tos` (and dev-login in debug builds);
+  `/auth/backchannel-logout`, `/auth/logout`, `/auth/session/accept-tos` (and
+  dev-login in debug builds);
   the FerrisKey custom-login routes under `/auth/session/*` are not
 - https only: `SSO_ISSUER_URL` (checked by `SsoSettings::from_env`), the
   discovery fetch and its redirects, `jwks_uri` and the authorization, token
@@ -221,6 +223,64 @@ URI `{base_url}/auth/callback`, post-logout redirect URI
 `{base_url}{login_page_url}`, and credentialed CORS on the token endpoint for
 `{base_url}`'s origin — the callback page redeems the code from the browser
 with `credentials: 'include'`, exactly as in FerrisKey mode.
+
+### Back-channel logout
+
+When the issuer ends one of its sessions (sign-out there, a revoked session,
+a passkey reset), it can tell the app, which then signs out every browser
+whose login was made in that issuer session ([OpenID Connect Back-Channel
+Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html)).
+Without it, the app's sessions outlive the issuer's.
+
+1. Record ended issuer sessions, persistently and for every replica, by
+   implementing two `AuthUserStore` methods over a table of your own:
+
+   ```sql
+   CREATE TABLE ended_sso_sessions (
+       sid      TEXT        PRIMARY KEY,
+       ended_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   ```
+
+   ```rust
+   async fn end_sso_session(&self, sid: &str) -> AuthResult<()> {
+       // INSERT … ON CONFLICT (sid) DO NOTHING, and prune rows older than
+       // the app's session lifetime
+   }
+   async fn sso_session_ended(&self, sid: &str) -> AuthResult<bool> {
+       // SELECT EXISTS (SELECT 1 FROM ended_sso_sessions WHERE sid = $1)
+   }
+   ```
+
+   The defaults record nothing: the endpoint answers `501` and nothing
+   changes.
+2. Add the guard to every route that reads the login, inside the session
+   layer:
+
+   ```rust
+   let app = app
+       .layer(axum::middleware::from_fn_with_state(state.clone(), oxidt_auth::sso_session_guard))
+       .layer(session_layer);
+   ```
+
+   It checks only sessions opened by this login whose id_token carried a
+   `sid` (one `sso_session_ended` lookup per request) and flushes an ended
+   one, so the request goes on signed out. It fails closed: if the store
+   cannot answer, the session is flushed too.
+3. At the issuer, set the client's back-channel logout URI to
+   `{base_url}/auth/backchannel-logout`. The issuer must put `sid` in its
+   id_tokens and logout tokens.
+
+`POST /auth/backchannel-logout` takes the form field `logout_token`: a JWT
+typed `logout+jwt`, signed with the issuer's keys, with our client id as its
+only audience, the back-channel `events` member, a `sid` and a `jti`, no
+`nonce`, and an `iat` at most five minutes old. It answers `200`, `400
+{"error":"invalid_request"}`, `501` (the store records nothing) or `503` (the
+issuer's keys are unreachable), all `no-store`. The issuer posts it server to
+server, so it is exempt from the CSRF check and the per-IP rate limit; if the
+app puts its own CSRF or origin check in front of `auth_router`, exempt this
+path there too. A token with an unknown `kid` fetches the keys again at most
+every 30 s.
 
 ## Local mode (no identity provider)
 

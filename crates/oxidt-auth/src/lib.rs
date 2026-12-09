@@ -79,7 +79,7 @@ pub use router::auth_router;
 pub use router::local_auth_router;
 
 #[cfg(feature = "axum")]
-pub use session::{LoggedInData, UserSession, login};
+pub use session::{LoggedInData, UserSession, login, sso_session_guard};
 
 #[cfg(feature = "topcoat")]
 pub mod topcoat;

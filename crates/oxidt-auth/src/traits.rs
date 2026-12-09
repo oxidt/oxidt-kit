@@ -3,7 +3,7 @@
 //! These traits decouple the auth crate from the host application (database, email, business logic).
 //! The host app provides concrete implementations that wrap `AppState`.
 
-use crate::error::AuthResult;
+use crate::error::{AuthError, AuthResult};
 use crate::types::{AuthTosAcceptance, AuthUser, NewAuthUser};
 
 /// User lookup, creation, migration, TOS, and post-login redirect.
@@ -88,6 +88,33 @@ pub trait AuthUserStore: Send + Sync + 'static {
     /// registration policy says, creating the account on first login. Return
     /// `true` only for a credential the operator set.
     async fn verify_password(&self, _email: &str, _password: &str) -> AuthResult<bool> {
+        Ok(false)
+    }
+
+    /// Record that the identity provider ended its session `sid` (an OIDC
+    /// Back-Channel Logout, `POST /auth/backchannel-logout`), so that
+    /// [`Self::sso_session_ended`] answers `true` for it from now on, in
+    /// every replica.
+    ///
+    /// Persist it, for example in a table of ended sids with the time they
+    /// ended, and prune rows older than the app's own session lifetime: no
+    /// session opened under that sid can outlive it. Recording the same sid
+    /// twice must succeed.
+    ///
+    /// The default records nothing and returns [`AuthError::NotImplemented`],
+    /// which answers the issuer `501`: the app's sessions then outlive the
+    /// issuer's, as before.
+    async fn end_sso_session(&self, _sid: &str) -> AuthResult<()> {
+        Err(AuthError::NotImplemented(
+            "This app does not record back-channel logouts".to_string(),
+        ))
+    }
+
+    /// Whether the identity provider has ended its session `sid` (see
+    /// [`Self::end_sso_session`]). Asked by [`crate::sso_session_guard`] on
+    /// every request of a session opened by a generic OIDC login, so keep it
+    /// a single indexed lookup. The default is `false`.
+    async fn sso_session_ended(&self, _sid: &str) -> AuthResult<bool> {
         Ok(false)
     }
 }

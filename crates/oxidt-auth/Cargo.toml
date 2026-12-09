@@ -152,7 +152,14 @@ name = "oxidt-auth"
 # that can make a post-quantum passkey does. Additive. A build before it refuses
 # such a passkey as an unsupported algorithm: don't roll an app back past it
 # once users have enrolled one.
-version = "0.21.1"
+# 0.22.0 adds OIDC Back-Channel Logout for generic issuers: `POST
+# /auth/backchannel-logout` (no CSRF check or rate limit; validated by
+# `JwksCache::validate_logout_token`), the id_token's `sid` kept in the
+# session, `AuthUserStore::end_sso_session` / `sso_session_ended` (defaults:
+# not recorded, answered `501`; never ended) and the `sso_session_guard`
+# middleware that signs out a browser whose issuer session ended. Additive
+# apart from the new `AuthError::NotImplemented` variant (`501`).
+version = "0.22.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

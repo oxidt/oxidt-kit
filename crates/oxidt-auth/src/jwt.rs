@@ -88,6 +88,31 @@ pub struct OidcJwtClaims {
     /// includes it and validation happens at the call site.
     #[serde(default)]
     pub nonce: Option<String>,
+    /// OIDC `sid` claim: the issuer's session the token was issued in. Kept
+    /// in the app's session so a back-channel logout for it can end that
+    /// session ([`JwksCache::validate_logout_token`]).
+    #[serde(default)]
+    pub sid: Option<String>,
+}
+
+/// The `events` member that marks a JWT as an OIDC Back-Channel Logout token.
+pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+/// How old a logout token's `iat` may be (plus the clock leeway).
+const LOGOUT_TOKEN_MAX_AGE_SECONDS: u64 = 300;
+
+/// While the keys were fetched less than this long ago, a logout token with
+/// an unknown `kid` does not fetch them again: that endpoint takes posts from
+/// anyone, unthrottled, and must not turn into a way to hammer the issuer.
+const LOGOUT_JWKS_REFRESH_FLOOR: Duration = Duration::from_secs(30);
+
+/// Claims of a validated back-channel logout token.
+#[derive(Debug)]
+pub struct LogoutTokenClaims {
+    /// The issuer's session that ended.
+    pub sid: String,
+    pub sub: Option<String>,
+    pub jti: String,
 }
 
 struct CachedJwks {
@@ -278,6 +303,60 @@ impl JwksCache {
     ///
     /// On unknown `kid`, attempts a single JWKS refresh to handle key rotation.
     pub async fn validate_token(&self, token: &str) -> Result<OidcJwtClaims, JwtError> {
+        let claims = self
+            .decode_verified(token, &["exp", "iat", "iss", "aud", "sub"], None)
+            .await?;
+        serde_json::from_value(claims).map_err(|e| {
+            tracing::warn!("JWT claims malformed: {e}");
+            JwtError::ValidationFailed
+        })
+    }
+
+    /// Validate an OIDC Back-Channel Logout token from a generic issuer
+    /// ([`JwksCache::oidc`]): the issuer's signature, `iss`, `aud` and `azp`
+    /// as for an id_token, and in addition the `logout+jwt` type, the
+    /// back-channel `events` member, a `sid` and a `jti`, no `nonce` (so an
+    /// id_token is never taken for one), and an `iat` at most five minutes
+    /// old. A FerrisKey cache refuses every token.
+    pub async fn validate_logout_token(&self, token: &str) -> Result<LogoutTokenClaims, JwtError> {
+        if !self.is_oidc() {
+            return Err(JwtError::ValidationFailed);
+        }
+        // The type first: it costs nothing and keeps id_tokens out before
+        // any key is looked up.
+        let header = jsonwebtoken::decode_header(token).map_err(|_| JwtError::InvalidToken)?;
+        if !header
+            .typ
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("logout+jwt"))
+        {
+            tracing::warn!(typ = ?header.typ, "logout token without the logout+jwt type");
+            return Err(JwtError::ValidationFailed);
+        }
+        let claims = self
+            .decode_verified(
+                token,
+                &["exp", "iss", "aud"],
+                Some(LOGOUT_JWKS_REFRESH_FLOOR),
+            )
+            .await?;
+        logout_claims(&claims, now_seconds()).ok_or_else(|| {
+            tracing::warn!("logout token claims refused");
+            JwtError::ValidationFailed
+        })
+    }
+
+    /// Verify `token`'s signature against the issuer's keys and check `exp`,
+    /// `iss`, `aud` (and for a generic issuer, a single audience and `azp`).
+    /// `required` claims must be present. On an unknown `kid` the keys are
+    /// fetched again once, unless `refresh_floor` is set and they were
+    /// fetched more recently than that.
+    async fn decode_verified(
+        &self,
+        token: &str,
+        required: &[&str],
+        refresh_floor: Option<Duration>,
+    ) -> Result<serde_json::Value, JwtError> {
         let header = jsonwebtoken::decode_header(token).map_err(|_| JwtError::InvalidToken)?;
         let kid = header.kid.as_deref().ok_or(JwtError::MissingKid)?;
 
@@ -291,14 +370,29 @@ impl JwksCache {
 
         // Try cached key first
         if let Some(key) = self.find_key(kid) {
-            return self.decode_with_key(token, &key, &issuers);
+            return self.decode_with_key(token, &key, &issuers, required);
+        }
+
+        if let Some(floor) = refresh_floor
+            && self.fetched_within(floor)
+        {
+            return Err(JwtError::UnknownKid);
         }
 
         // Key not found or cache expired — refresh JWKS (handles key rotation)
         self.refresh_jwks(jwks_url).await?;
 
         let key = self.find_key(kid).ok_or(JwtError::UnknownKid)?;
-        self.decode_with_key(token, &key, &issuers)
+        self.decode_with_key(token, &key, &issuers, required)
+    }
+
+    /// Whether the keys were fetched less than `age` ago.
+    fn fetched_within(&self, age: Duration) -> bool {
+        self.cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(|c| c.fetched_at.elapsed() < age))
+            .unwrap_or(false)
     }
 
     fn find_key(&self, kid: &str) -> Option<jsonwebtoken::DecodingKey> {
@@ -353,7 +447,8 @@ impl JwksCache {
         token: &str,
         key: &jsonwebtoken::DecodingKey,
         issuers: &[&str],
-    ) -> Result<OidcJwtClaims, JwtError> {
+        required: &[&str],
+    ) -> Result<serde_json::Value, JwtError> {
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
         validation.set_issuer(issuers);
         validation.set_audience(&[&self.expected_audience]);
@@ -362,7 +457,7 @@ impl JwksCache {
         // non-Option fields, but this rejects tokens missing `exp`/`iat`
         // before they can be considered valid). Nonce isn't on the OIDC
         // spec list but is checked separately at the call site.
-        validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
+        validation.set_required_spec_claims(required);
         validation.validate_nbf = true;
         validation.leeway = CLOCK_LEEWAY_SECONDS;
 
@@ -398,11 +493,42 @@ impl JwksCache {
             }
         }
 
-        serde_json::from_value(token_data.claims).map_err(|e| {
-            tracing::warn!("JWT claims malformed: {e}");
-            JwtError::ValidationFailed
-        })
+        Ok(token_data.claims)
     }
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The back-channel logout checks beyond the signature and `exp`/`iss`/`aud`
+/// (OpenID Connect Back-Channel Logout 1.0, section 2.6), at time `now`.
+fn logout_claims(claims: &serde_json::Value, now: u64) -> Option<LogoutTokenClaims> {
+    let text = |name: &str| {
+        claims
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let event = claims.get("events")?.get(BACKCHANNEL_LOGOUT_EVENT)?;
+    if !event.is_object() || claims.get("nonce").is_some() {
+        return None;
+    }
+    let iat = claims.get("iat")?.as_u64()?;
+    let fresh = iat <= now + CLOCK_LEEWAY_SECONDS
+        && now.saturating_sub(iat) <= LOGOUT_TOKEN_MAX_AGE_SECONDS + CLOCK_LEEWAY_SECONDS;
+    if !fresh {
+        return None;
+    }
+    Some(LogoutTokenClaims {
+        sid: text("sid")?,
+        sub: text("sub"),
+        jti: text("jti")?,
+    })
 }
 
 #[derive(Debug)]
