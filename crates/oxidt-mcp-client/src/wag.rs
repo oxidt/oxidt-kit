@@ -119,19 +119,18 @@ pub async fn discover(mcp_url: &str) -> Result<AuthorizationServer, Error> {
 
 async fn find(net: &Net, mcp: &Url) -> Result<AuthorizationServer, Error> {
     // Where the endpoint's 401 challenge points (RFC 9728 §5.1, as the MCP
-    // spec asks), then RFC 9728 §3.1 and the same fallbacks rmcp tries.
-    let mut candidates: Vec<Url> = challenge(net, mcp).await?.into_iter().collect();
-    candidates.extend(
-        well_known(mcp.path(), "oauth-protected-resource")
-            .iter()
-            .map(|path| at(mcp, path)),
-    );
-    let mut prm = None;
-    for candidate in &candidates {
-        if let Some(doc) = get_json(net, candidate).await? {
-            prm = Some(doc);
+    // spec asks). A pointer that cannot be fetched (not public https, not
+    // reachable) is passed over, as rmcp does.
+    let mut prm = match challenge(net, mcp).await? {
+        Some(advertised) => get_json(net, &advertised).await.ok().flatten(),
+        None => None,
+    };
+    // Then RFC 9728 §3.1 and the same fallbacks rmcp tries.
+    for path in well_known(mcp.path(), "oauth-protected-resource") {
+        if prm.is_some() {
             break;
         }
+        prm = get_json(net, &at(mcp, &path)).await?;
     }
     let prm = prm.ok_or(Error::NotOffered)?;
     let resource = prm["resource"].as_str().ok_or(Error::Discovery)?;
@@ -414,15 +413,19 @@ mod tests {
             "grant_types_supported": [GRANT_TYPE_JWT_BEARER],
             "authorization_grant_profiles_supported": [GRANT_PROFILE],
         });
-        // Two more MCP endpoints that answer 401: one points at metadata
-        // outside the well-known paths, one at nothing, its metadata being
-        // at the well-known path.
+        // More MCP endpoints that answer 401: one points at metadata outside
+        // the well-known paths; the others at nothing, or at a URL that
+        // cannot be fetched, their metadata being at the well-known path.
         let prm_for = |path: &str| {
             let mut doc = prm.clone();
             doc["resource"] = json!(format!("{base}/{path}"));
             doc
         };
-        let (pointed, dangling) = (prm_for("challenged"), prm_for("dangling"));
+        let (pointed, dangling, unfetchable) = (
+            prm_for("challenged"),
+            prm_for("dangling"),
+            prm_for("unfetchable"),
+        );
         let challenge = |metadata: String| {
             let header = format!(r#"Bearer error="invalid_token", resource_metadata="{metadata}""#);
             move || async move {
@@ -447,6 +450,18 @@ mod tests {
             .route(
                 "/.well-known/oauth-protected-resource/dangling",
                 get(move || async move { Json(dangling) }),
+            )
+            // https to this plain-http listener: the fetch fails.
+            .route(
+                "/unfetchable",
+                get(challenge(format!(
+                    "{}/meta/challenged",
+                    base.replace("http://", "https://")
+                ))),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/unfetchable",
+                get(move || async move { Json(unfetchable) }),
             )
             .route(
                 "/.well-known/oauth-authorization-server/auth",
@@ -519,10 +534,13 @@ mod tests {
         let server = find(&direct(), &mcp).await.unwrap();
         assert_eq!(server.resource, format!("{base}/challenged"));
         assert_eq!(server.issuer, format!("{base}/auth"));
-        // A pointer to nothing falls back to the well-known paths.
-        let mcp = Url::parse(&format!("{base}/dangling")).unwrap();
-        let server = find(&direct(), &mcp).await.unwrap();
-        assert_eq!(server.resource, format!("{base}/dangling"));
+        // A pointer to nothing, or one that cannot be fetched, falls back to
+        // the well-known paths.
+        for path in ["dangling", "unfetchable"] {
+            let mcp = Url::parse(&format!("{base}/{path}")).unwrap();
+            let server = find(&direct(), &mcp).await.unwrap();
+            assert_eq!(server.resource, format!("{base}/{path}"));
+        }
     }
 
     #[test]
