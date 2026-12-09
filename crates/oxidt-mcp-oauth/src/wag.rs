@@ -31,14 +31,20 @@ use oxidt_wag::{
 };
 
 /// Add the `jwt-bearer` grant type and the WAG grant profile (draft §8) to
-/// a [`crate::metadata::authorization_server`] document.
+/// a [`crate::metadata::authorization_server`] document. Profiles it
+/// already lists stay.
 pub fn advertise(doc: &mut Value) {
     if let Some(grants) = doc["grant_types_supported"].as_array_mut()
         && !grants.iter().any(|g| g == GRANT_TYPE_JWT_BEARER)
     {
         grants.push(json!(GRANT_TYPE_JWT_BEARER));
     }
-    doc["authorization_grant_profiles_supported"] = json!([GRANT_PROFILE]);
+    let profiles = &mut doc["authorization_grant_profiles_supported"];
+    match profiles.as_array_mut() {
+        Some(list) if list.iter().any(|p| p == GRANT_PROFILE) => {}
+        Some(list) => list.push(json!(GRANT_PROFILE)),
+        None => *profiles = json!([GRANT_PROFILE]),
+    }
 }
 
 /// The token request form for this grant. Missing values deserialize as
@@ -271,6 +277,16 @@ mod tests {
             .remove("authorization_grant_profiles_supported");
         doc["grant_types_supported"] = json!(["authorization_code"]);
         assert_eq!(doc, plain);
+
+        // A profile the app already lists stays.
+        let mut doc = plain.clone();
+        doc["authorization_grant_profiles_supported"] = json!(["urn:example:other"]);
+        advertise(&mut doc);
+        advertise(&mut doc);
+        assert_eq!(
+            doc["authorization_grant_profiles_supported"],
+            json!(["urn:example:other", GRANT_PROFILE])
+        );
     }
 
     #[test]
