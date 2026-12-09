@@ -147,7 +147,12 @@ name = "oxidt-auth"
 # nonce. The `axum` feature enables rustls `prefer-post-quantum`, so outbound
 # TLS offers X25519MLKEM768 first. Breaking: `AuthConfig` gains a required
 # field, and apps that relied on silent re-linking must turn it on.
-version = "0.21.0"
+# 0.21.1 accepts ML-DSA passkeys (RFC 9964: ML-DSA-65, -44, -87) under
+# `passkey-rp`, offered ahead of the classical algorithms, so an authenticator
+# that can make a post-quantum passkey does. Additive. A build before it refuses
+# such a passkey as an unsupported algorithm: don't roll an app back past it
+# once users have enrolled one.
+version = "0.21.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -210,6 +215,9 @@ url = { version = "2.5", optional = true }
 # the IdP never link them.
 ring = { version = "0.17", optional = true }
 ciborium = { version = "0.2", optional = true }
+# ML-DSA passkeys (RFC 9964): ring has no ML-DSA. Already in the build through
+# jsonwebtoken and rustls; 1.18.1 has ML-DSA in `signature`.
+aws-lc-rs = { version = "1.18.1", optional = true }
 
 # Web dependencies (login page component)
 dioxus = { version = "0.7.10", features = ["fullstack", "lib"], optional = true }
@@ -272,7 +280,7 @@ axum = [
 #
 # Additive, not an alternative: seggwat runs this alongside FerrisKey login.
 # Requires `axum`, and an `AuthPasskeyStore` on `AuthState`.
-passkey-rp = ["axum", "dep:ring", "dep:ciborium"]
+passkey-rp = ["axum", "dep:ring", "dep:ciborium", "dep:aws-lc-rs"]
 # Self-owned login: email OTP + passkeys, no identity provider. The app is its
 # own Relying Party (implies `passkey-rp`) and mounts `local_auth_router` in
 # place of `auth_router`. Additive at the crate level — the FerrisKey flow still

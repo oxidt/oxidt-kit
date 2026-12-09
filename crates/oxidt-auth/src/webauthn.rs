@@ -11,20 +11,31 @@
 //! * Attestation policy is **none** (`attestation: "none"` is requested and
 //!   attestation statements are not verified — same trust model as accepting
 //!   any authenticator, which is what a consumer login wants).
-//! * Supported algorithms: ES256 (-7), EdDSA (-8), RS256 (-257) — the set
-//!   every real-world authenticator falls into.
+//! * Supported algorithms: ML-DSA-65 (-49), ML-DSA-44 (-48), ML-DSA-87 (-50)
+//!   (RFC 9964, post-quantum), offered first, then ES256 (-7), EdDSA (-8),
+//!   RS256 (-257), the set every classical authenticator falls into. An
+//!   authenticator takes the first one it supports, so one that can make an
+//!   ML-DSA passkey does.
 //! * User verification is **required** in both ceremonies: a passkey login is
 //!   single-factor, so the authenticator must have checked the user
 //!   (biometric / PIN / screen lock).
 //!
-//! All signature verification is `ring` (already in-tree via rustls) — no
-//! openssl. CBOR via `ciborium`.
+//! Classical signatures are verified with `ring`, ML-DSA with `aws-lc-rs`
+//! (pure ML-DSA, empty context, as RFC 9964 requires) — no openssl. CBOR via
+//! `ciborium`.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::Value as Cbor;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+// COSE algorithm identifiers for ML-DSA (RFC 9964 §8.1.1).
+const ML_DSA_44: i64 = -48;
+const ML_DSA_65: i64 = -49;
+const ML_DSA_87: i64 = -50;
+/// COSE key type AKP (RFC 9964 §3), which ML-DSA public keys use.
+const KTY_AKP: i64 = 7;
 
 // Authenticator data flag bits (WebAuthn §6.1).
 const FLAG_UP: u8 = 0x01; // user present
@@ -100,6 +111,9 @@ pub fn registration_options(
         },
         "challenge": challenge,
         "pubKeyCredParams": [
+            { "type": "public-key", "alg": ML_DSA_65 },
+            { "type": "public-key", "alg": ML_DSA_44 },
+            { "type": "public-key", "alg": ML_DSA_87 },
             { "type": "public-key", "alg": -7 },
             { "type": "public-key", "alg": -8 },
             { "type": "public-key", "alg": -257 },
@@ -407,6 +421,11 @@ enum CoseKey {
     Ed25519(Vec<u8>),
     /// RS256: (n, e).
     Rs256(Vec<u8>, Vec<u8>),
+    /// ML-DSA: the parameter set and the raw public key (FIPS 204).
+    MlDsa(
+        &'static aws_lc_rs::signature::PqdsaVerificationAlgorithm,
+        Vec<u8>,
+    ),
 }
 
 /// Parse a COSE_Key (RFC 9052 §7) into one of the supported algorithms.
@@ -462,6 +481,23 @@ fn parse_cose_key(cose: &[u8]) -> WebauthnResult<CoseKey> {
             let e = get_bytes(-2, "RS256 key missing e")?;
             Ok(CoseKey::Rs256(n, e))
         }
+        ML_DSA_44 | ML_DSA_65 | ML_DSA_87 => {
+            // AKP. -1 = pub, at the parameter set's exact length.
+            use aws_lc_rs::signature::{ML_DSA_44 as P44, ML_DSA_65 as P65, ML_DSA_87 as P87};
+            let (params, len) = match alg {
+                ML_DSA_44 => (&P44, 1312),
+                ML_DSA_65 => (&P65, 1952),
+                _ => (&P87, 2592),
+            };
+            if get(1).and_then(Cbor::as_integer) != Some(KTY_AKP.into()) {
+                return Err(WebauthnError::Malformed("ML-DSA key is not of type AKP"));
+            }
+            let public = get_bytes(-1, "ML-DSA key missing pub")?;
+            if public.len() != len {
+                return Err(WebauthnError::Malformed("ML-DSA public key length"));
+            }
+            Ok(CoseKey::MlDsa(params, public))
+        }
         other => Err(WebauthnError::UnsupportedAlgorithm(other)),
     }
 }
@@ -479,6 +515,10 @@ fn verify_signature(cose: &[u8], message: &[u8], signature: &[u8]) -> WebauthnRe
             .map_err(|_| WebauthnError::BadSignature),
         CoseKey::Rs256(n, e) => signature::RsaPublicKeyComponents { n: &n, e: &e }
             .verify(&signature::RSA_PKCS1_2048_8192_SHA256, message, signature)
+            .map_err(|_| WebauthnError::BadSignature),
+        // Raw signature bytes over the same message (no DER).
+        CoseKey::MlDsa(params, key) => aws_lc_rs::signature::UnparsedPublicKey::new(params, &key)
+            .verify(message, signature)
             .map_err(|_| WebauthnError::BadSignature),
     }
 }
@@ -829,6 +869,128 @@ mod tests {
             |m| key.sign(&rng, m).unwrap().as_ref().to_vec(),
         );
         assert!(verify_authentication(&other, &challenge, &cred, &cose, 5).is_err());
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// RFC 9964 Appendix A.2: each COSE key (with its `kid`) verifies the
+    /// RFC's signature over its to-be-signed bytes, and not a tampered one.
+    #[test]
+    fn ml_dsa_rfc_9964_vectors_verify() {
+        for (name, json) in [
+            ("ML-DSA-44", include_str!("../testdata/ml-dsa-44.json")),
+            ("ML-DSA-65", include_str!("../testdata/ml-dsa-65.json")),
+            ("ML-DSA-87", include_str!("../testdata/ml-dsa-87.json")),
+        ] {
+            let v: Value = serde_json::from_str(json).unwrap();
+            let field = |k: &str| unhex(v[k].as_str().unwrap());
+            let (key, message, mut sig) = (
+                field("key"),
+                field("raw_to_be_signed"),
+                field("raw_signature"),
+            );
+            verify_signature(&key, &message, &sig).unwrap_or_else(|e| panic!("{name}: {e}"));
+            sig[0] ^= 1;
+            assert!(matches!(
+                verify_signature(&key, &message, &sig),
+                Err(WebauthnError::BadSignature)
+            ));
+        }
+    }
+
+    fn cose_ml_dsa(alg: i64, kty: i64, public_key: &[u8]) -> Vec<u8> {
+        let map = Cbor::Map(vec![
+            (Cbor::Integer(1.into()), Cbor::Integer(kty.into())),
+            (Cbor::Integer(3.into()), Cbor::Integer(alg.into())),
+            (Cbor::Integer((-1).into()), Cbor::Bytes(public_key.to_vec())),
+        ]);
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&map, &mut out).unwrap();
+        out
+    }
+
+    fn ml_dsa_sign(key: &aws_lc_rs::signature::PqdsaKeyPair, message: &[u8]) -> Vec<u8> {
+        let mut sig = vec![0; key.algorithm().signature_len()];
+        let n = key.sign(message, &mut sig).unwrap();
+        sig.truncate(n);
+        sig
+    }
+
+    /// The largest parameter set through both ceremonies, as an authenticator
+    /// that makes ML-DSA passkeys would send them.
+    #[test]
+    fn ml_dsa_87_registers_and_authenticates() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+        let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+        let cose = cose_ml_dsa(ML_DSA_87, KTY_AKP, key.public_key().as_ref());
+        let challenge = generate_challenge().unwrap();
+        let cred = registration_credential(
+            &challenge,
+            "http://localhost:8080",
+            b"pq",
+            &cose,
+            FLAG_UP | FLAG_UV,
+        );
+        let reg = verify_registration(&rp(), &challenge, &cred).expect("registration verifies");
+        assert_eq!(reg.public_key_cose, cose);
+
+        let challenge = generate_challenge().unwrap();
+        let cred = assertion(
+            &challenge,
+            "http://localhost:8080",
+            FLAG_UP | FLAG_UV,
+            0,
+            |m| ml_dsa_sign(&key, m),
+        );
+        verify_authentication(&rp(), &challenge, &cred, &cose, 0).expect("assertion verifies");
+        let other = generate_challenge().unwrap();
+        assert!(verify_authentication(&rp(), &other, &cred, &cose, 0).is_err());
+    }
+
+    /// A key must be AKP, its length must match its alg, and a signature of
+    /// another parameter set fails.
+    #[test]
+    fn ml_dsa_keys_are_checked() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let k44 = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING).unwrap();
+        let k65 = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let p44 = k44.public_key().as_ref();
+        assert!(parse_cose_key(&cose_ml_dsa(ML_DSA_44, KTY_AKP, p44)).is_ok());
+        for bad in [
+            cose_ml_dsa(ML_DSA_44, 1, p44),
+            cose_ml_dsa(ML_DSA_65, KTY_AKP, p44),
+            cose_ml_dsa(ML_DSA_44, KTY_AKP, &p44[1..]),
+        ] {
+            assert!(matches!(
+                parse_cose_key(&bad),
+                Err(WebauthnError::Malformed(_))
+            ));
+        }
+        let message = b"authData and clientDataHash";
+        let cose44 = cose_ml_dsa(ML_DSA_44, KTY_AKP, p44);
+        assert!(verify_signature(&cose44, message, &ml_dsa_sign(&k44, message)).is_ok());
+        assert!(matches!(
+            verify_signature(&cose44, message, &ml_dsa_sign(&k65, message)),
+            Err(WebauthnError::BadSignature)
+        ));
+    }
+
+    /// ML-DSA is offered first, so an authenticator that can make one does.
+    #[test]
+    fn ml_dsa_is_offered_before_the_classical_algorithms() {
+        let opts = registration_options(&rp(), "c", b"u", "n", "d", &[]);
+        let algs: Vec<i64> = opts["pubKeyCredParams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["alg"].as_i64().unwrap())
+            .collect();
+        assert_eq!(algs, [ML_DSA_65, ML_DSA_44, ML_DSA_87, -7, -8, -257]);
     }
 
     #[test]
