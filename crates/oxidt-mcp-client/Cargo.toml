@@ -23,6 +23,15 @@ oxidt-egress = { path = "../oxidt-egress", features = ["client", "tokio"] }
 reqwest = { version = "0.13.1", default-features = false, features = [
     "rustls",
 ] }
+# Named only for `prefer-post-quantum`, which reqwest's default-features-off
+# rustls leaves out: with it the aws-lc-rs provider offers the hybrid
+# X25519MLKEM768 key share first, so MCP, OAuth and WAG traffic recorded
+# today gets hybrid protection wherever the server supports it. Cargo unifies
+# features, so every reqwest client in the app binary gains it. An app that
+# installs `rustls::crypto::ring` as the process default stays classical.
+rustls = { version = "0.23.46", default-features = false, features = [
+    "prefer-post-quantum",
+] }
 rmcp = { version = "3.9", default-features = false, features = [
     "client",
     "transport-streamable-http-client-reqwest",

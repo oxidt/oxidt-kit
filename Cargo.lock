@@ -3327,6 +3327,7 @@ dependencies = [
  "oxidt-egress",
  "reqwest 0.13.4",
  "rmcp",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
