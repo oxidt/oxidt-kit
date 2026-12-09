@@ -158,7 +158,8 @@ name = "oxidt-auth"
 # session, `AuthUserStore::end_sso_session` / `sso_session_ended` (defaults:
 # not recorded, answered `501`; never ended) and the `sso_session_guard`
 # middleware that signs out a browser whose issuer session ended. Additive
-# apart from the new `AuthError::NotImplemented` variant (`501`).
+# apart from the new `AuthError::NotImplemented` variant (`501`). Also
+# `UserSession::terms_pending`, so a page can reopen the terms step.
 version = "0.22.0"
 authors.workspace = true
 edition.workspace = true

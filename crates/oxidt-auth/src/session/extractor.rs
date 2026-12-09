@@ -35,6 +35,12 @@ impl UserSession {
         self.data_for_terms()
     }
 
+    /// Whether this is a signed-in session still held behind the terms step,
+    /// so a page can reopen that step instead of the sign-in form.
+    pub fn terms_pending(&self) -> bool {
+        self.terms_pending && self.data.is_some()
+    }
+
     /// Only the acceptance handler may use the identity while terms are pending.
     pub(crate) fn data_for_terms(self) -> Result<LoggedInData, AuthError> {
         self.data.ok_or(AuthError::UserNotLoggedIn)
