@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "oxidt-mcp-oauth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ephyra",
  "oxidt-crypto",

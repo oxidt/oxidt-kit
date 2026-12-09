@@ -7,7 +7,7 @@ storage, sessions or consent page.
 
 ```toml
 [dependencies]
-oxidt-mcp-oauth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-oauth-v0.1.0" }
+oxidt-mcp-oauth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-oauth-v0.2.0" }
 ```
 
 No axum, no database, no clock. Every function is pure: requests in, a
