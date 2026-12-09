@@ -145,7 +145,9 @@ fn typ_is_required_unless_the_registration_waives_it() {
         );
     }
     let lax = [registration(&key, ISSUER, None, false)];
-    assert!(check(&signed(&key, None, claims(ISSUER)), &lax).is_ok());
+    for typ in [None, Some("JWT")] {
+        assert!(check(&signed(&key, typ, claims(ISSUER)), &lax).is_ok());
+    }
 }
 
 #[test]

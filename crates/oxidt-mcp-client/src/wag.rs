@@ -224,9 +224,12 @@ async fn post(
     if !bearer || answer.expires_in == 0 {
         return Err(Error::Token);
     }
+    let expires_at = SystemTime::now()
+        .checked_add(Duration::from_secs(answer.expires_in))
+        .ok_or(Error::Token)?;
     Ok(AccessToken {
         token: usable(answer.access_token).map_err(|_| Error::Token)?,
-        expires_at: SystemTime::now() + Duration::from_secs(answer.expires_in),
+        expires_at,
         scope: answer.scope,
     })
 }
@@ -426,6 +429,66 @@ mod tests {
     }
 
     #[test]
+    fn discovery_locations_and_resource_matching_follow_rmcp() {
+        assert_eq!(
+            well_known("/mcp", "oauth-protected-resource"),
+            [
+                "/.well-known/oauth-protected-resource/mcp",
+                "/mcp/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-protected-resource",
+            ]
+        );
+        assert_eq!(
+            well_known("/", "oauth-protected-resource"),
+            ["/.well-known/oauth-protected-resource"]
+        );
+        let urls = |issuer: &str| -> Vec<String> {
+            authorization_server_metadata(&Url::parse(issuer).unwrap())
+                .iter()
+                .map(Url::to_string)
+                .collect()
+        };
+        assert_eq!(
+            urls("https://auth.example.com"),
+            [
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+                "https://auth.example.com/.well-known/openid-configuration",
+            ]
+        );
+        assert_eq!(
+            urls("https://auth.example.com/tenant1"),
+            [
+                "https://auth.example.com/.well-known/oauth-authorization-server/tenant1",
+                "https://auth.example.com/.well-known/openid-configuration/tenant1",
+                "https://auth.example.com/tenant1/.well-known/openid-configuration",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+
+        let mcp = Url::parse("https://mcp.example.com/v1/mcp").unwrap();
+        let same = |resource: &str| same_resource(&mcp, &Url::parse(resource).unwrap());
+        for resource in [
+            "https://mcp.example.com/v1/mcp",
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v1/",
+            "https://mcp.example.com/",
+            "https://mcp.example.com:443/v1/mcp",
+        ] {
+            assert!(same(resource), "{resource}");
+        }
+        for resource in [
+            "https://mcp.example.com/v1/mc",
+            "https://mcp.example.com/v1/mcp/more",
+            "https://mcp.example.com:8443/v1/mcp",
+            "http://mcp.example.com/v1/mcp",
+            "https://other.example.com/v1/mcp",
+            "https://mcp.example.com/v1/mcp#frag",
+        ] {
+            assert!(!same(resource), "{resource}");
+        }
+    }
+
+    #[test]
     fn rmcp_cannot_read_the_drafts_metadata_example() {
         let example = json!({
             "issuer": "https://as.example.com",
@@ -481,6 +544,13 @@ mod tests {
                 (
                     StatusCode::OK,
                     json!({"access_token": "at", "token_type": "mac", "expires_in": 60}),
+                ),
+                Error::Token,
+            ),
+            (
+                (
+                    StatusCode::OK,
+                    json!({"access_token": "at", "expires_in": u64::MAX}),
                 ),
                 Error::Token,
             ),

@@ -136,6 +136,8 @@ pub enum Error {
     /// [`verify`]) has no key with the assertion's `kid`. Refetch that
     /// issuer's JWKS once and verify again before giving up: issuers rotate
     /// keys. Nothing was recorded, so the same assertion can be retried.
+    /// This fires before the signature is checked, so anyone can cause it:
+    /// refetch at most every few seconds per issuer.
     #[error("the issuer has no key with the assertion's kid")]
     UnknownKey { registration: usize },
     #[error("the issuer's key is not a P-256 signing key for ES256")]
