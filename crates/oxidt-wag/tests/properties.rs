@@ -407,7 +407,7 @@ fn accepted_by(m: &Model) -> Option<usize> {
     let matching: Vec<usize> = (0..m.registrations.len())
         .filter(|&i| {
             let r = &m.registrations[i];
-            r.issuer == g.iss && r.tenant.is_none_or(|t| Some(t) == g.tenant)
+            r.issuer == g.iss && r.tenant == g.tenant
         })
         .collect();
     let [index] = matching[..] else {
@@ -601,7 +601,7 @@ fn model(g: &mut Source) -> Model {
                 g.pick(&[ISS_A, ISS_B])
             },
             tenant: if i == 0 && g.bool_with(0.95) {
-                *g.pick(&[None, grant.tenant])
+                grant.tenant
             } else {
                 *g.pick(&[None, Some("org_1"), Some("org_2")])
             },

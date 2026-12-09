@@ -29,8 +29,8 @@
 //! - **Claude Tag**: one issuer, [`CLAUDE_TAG_ISSUER`], for **every**
 //!   Anthropic organization. Its tokens carry no documented `typ` and live
 //!   600 s. Register it with `require_typ: false` and `tenant: Some(<your
-//!   org_… id>)`. A registration without `tenant` accepts every Claude Tag
-//!   organization's agents.
+//!   org_… id>)`: tenants match exactly, so a registration without one
+//!   accepts no Claude Tag grant at all.
 
 mod mint;
 mod verify;

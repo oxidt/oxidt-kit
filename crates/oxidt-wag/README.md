@@ -12,7 +12,7 @@ change, and so may this crate.
 
 ```toml
 [dependencies]
-oxidt-wag = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-wag-v0.1.0" }
+oxidt-wag = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-wag-v0.2.0" }
 ```
 
 No HTTP, no storage, no clock: times are Unix seconds you pass in.
@@ -52,15 +52,17 @@ match oxidt_wag::verify(assertion, &registrations, &opts, &replay_store).await {
 ```
 
 The checks, in order: exactly one registration matches `iss` (exact string)
-and, when it names one, `tenant`; `typ` is `oauth-wag+jwt` when the
+and exactly its `tenant` (none for a registration without one); `typ` is `oauth-wag+jwt` when the
 registration requires it, else absent, `JWT` or `oauth-wag+jwt`; no `crit`
 header; ES256 only; the `kid` names a P-256 key of *that* registration whose
 `use` and `key_ops`, when present, allow verifying; the signature; `aud` is a string or one-element array equal to
 `expected_aud`; `exp`, `nbf`, `iat` against `now` with leeway; `exp - iat`
 ≤ `max_lifetime`; and last, `jti` through the app's `ReplayGuard`.
 
-**A registration without `tenant` for a shared issuer trusts every
-organization under it.** For Claude Tag that is every Anthropic customer.
+**Tenants match exactly.** A registration with `tenant` takes only that
+tenant's grants; one without takes only grants that carry no `tenant`. There is
+no wildcard, so one registration can never let in organizations that never
+registered. Claude Tag and Claude Managed Agents always send a tenant: set it.
 
 ## Where the issuers differ from the draft
 

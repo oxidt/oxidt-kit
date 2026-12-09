@@ -19,10 +19,11 @@ pub struct IssuerRegistration {
     /// checking its discovery document names exactly `issuer`), and refetch
     /// on [`Error::UnknownKey`].
     pub keys: JwkSet,
-    /// For an issuer shared by many organizations: the `tenant` claim a
-    /// grant must carry to match. `None` matches every tenant, so a `None`
-    /// registration for [`crate::CLAUDE_TAG_ISSUER`] accepts the agents of
-    /// **every** Claude Tag organization.
+    /// The `tenant` claim a grant must carry to match, compared exactly:
+    /// `Some(t)` matches only grants whose `tenant` is `t`, and `None` only
+    /// grants without a `tenant`. There is no wildcard, so a registration
+    /// can never cover tenants nobody registered. Issuers that always send a
+    /// tenant (Claude Tag, Claude Managed Agents) need it set.
     pub tenant: Option<String>,
     /// Reject a grant whose `typ` is not `oauth-wag+jwt`, as the draft
     /// requires. Claude Tag documents no `typ`: set `false` for it. `false`
@@ -33,7 +34,7 @@ pub struct IssuerRegistration {
 
 impl IssuerRegistration {
     fn matches(&self, iss: &str, tenant: Option<&str>) -> bool {
-        self.issuer == iss && self.tenant.as_deref().is_none_or(|t| Some(t) == tenant)
+        self.issuer == iss && self.tenant.as_deref() == tenant
     }
 }
 

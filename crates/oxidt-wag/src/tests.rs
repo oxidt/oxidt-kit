@@ -93,7 +93,7 @@ fn mint_then_verify() {
     assert_eq!(header.alg, Algorithm::ES256);
     assert_eq!(header.kid.as_deref(), Some(key.kid()));
 
-    let verified = check(&grant, &[registration(&key, ISSUER, None, true)]).unwrap();
+    let verified = check(&grant, &[registration(&key, ISSUER, Some("acme"), true)]).unwrap();
     assert_eq!(verified.registration, 0);
     let c = verified.claims;
     assert_eq!(
@@ -120,7 +120,7 @@ fn mint_bounds_ttl_and_nickname_and_keeps_typed_claims() {
     p.nickname = Some("é".repeat(100));
     p.extra.insert("sub".into(), json!("someone-else"));
     let grant = mint(&key, p).unwrap();
-    let c = check(&grant, &[registration(&key, ISSUER, None, true)])
+    let c = check(&grant, &[registration(&key, ISSUER, Some("acme"), true)])
         .unwrap()
         .claims;
     assert_eq!(c.nickname.unwrap().chars().count(), 64);
@@ -241,7 +241,7 @@ fn critical_header_extensions_are_refused() {
 fn a_key_restricted_to_other_operations_is_unusable() {
     let key = SigningKey::generate().unwrap();
     let grant = mint(&key, params()).unwrap();
-    let mut reg = registration(&key, ISSUER, None, true);
+    let mut reg = registration(&key, ISSUER, Some("acme"), true);
     reg.keys.keys[0].common.public_key_use = None;
     reg.keys.keys[0].common.key_operations = Some(vec![KeyOperations::Encrypt]);
     assert_eq!(
@@ -305,20 +305,14 @@ fn a_shared_issuer_is_told_apart_by_tenant() {
     let grant = mint(&key, params()).unwrap(); // tenant "acme"
 
     // Two registrations that both match are a configuration error.
-    for (a, b) in [
-        (None, None),
-        (Some("acme"), Some("acme")),
-        (None, Some("acme")),
-    ] {
-        let regs = [
-            registration(&key, ISSUER, a, true),
-            registration(&key, ISSUER, b, true),
-        ];
-        assert_eq!(
-            check(&grant, &regs).unwrap_err(),
-            Error::AmbiguousRegistration
-        );
-    }
+    let regs = [
+        registration(&key, ISSUER, Some("acme"), true),
+        registration(&key, ISSUER, Some("acme"), true),
+    ];
+    assert_eq!(
+        check(&grant, &regs).unwrap_err(),
+        Error::AmbiguousRegistration
+    );
 
     let regs = [
         registration(&key, ISSUER, Some("globex"), true),
@@ -326,10 +320,29 @@ fn a_shared_issuer_is_told_apart_by_tenant() {
     ];
     assert_eq!(check(&grant, &regs).unwrap().registration, 1);
 
+    // A registration without a tenant is not a wildcard: it neither takes
+    // a tenant's grant nor makes the tenant's own registration ambiguous.
+    let platform = registration(&key, ISSUER, None, true);
+    assert_eq!(
+        check(&grant, std::slice::from_ref(&platform)).unwrap_err(),
+        Error::UntrustedIssuer
+    );
+    let regs = [
+        platform.clone(),
+        registration(&key, ISSUER, Some("acme"), true),
+    ];
+    assert_eq!(check(&grant, &regs).unwrap().registration, 1);
+    let untenanted = signed(&key, Some("oauth-wag+jwt"), claims(ISSUER));
+    assert_eq!(check(&untenanted, &regs).unwrap().registration, 0);
+    let both = [platform.clone(), platform];
+    assert_eq!(
+        check(&untenanted, &both).unwrap_err(),
+        Error::AmbiguousRegistration
+    );
+
     // Tenant mismatch, and a grant without the claim.
     let globex = [registration(&key, ISSUER, Some("globex"), true)];
     assert_eq!(check(&grant, &globex).unwrap_err(), Error::UntrustedIssuer);
-    let untenanted = signed(&key, Some("oauth-wag+jwt"), claims(ISSUER));
     assert_eq!(
         check(&untenanted, &globex).unwrap_err(),
         Error::UntrustedIssuer
@@ -390,7 +403,7 @@ fn time_checks_use_the_given_clock_with_leeway() {
 #[test]
 fn a_jti_is_accepted_once_per_issuer() {
     let key = SigningKey::generate().unwrap();
-    let regs = [registration(&key, ISSUER, None, true)];
+    let regs = [registration(&key, ISSUER, Some("acme"), true)];
     let grant = mint(&key, params()).unwrap();
     let guard = MemoryReplayGuard::default();
     assert!(block_on(verify(&grant, &regs, &opts(), &guard)).is_ok());
@@ -418,14 +431,14 @@ fn keys_come_only_from_the_matched_registration() {
     // Another issuer holds the key: it is not used for this one.
     let regs = [
         registration(&key, "https://other.example.com", None, true),
-        registration(&other, ISSUER, None, true),
+        registration(&other, ISSUER, Some("acme"), true),
     ];
     assert_eq!(
         check(&grant, &regs).unwrap_err(),
         Error::UnknownKey { registration: 1 }
     );
     // Same kid, different key: the signature fails.
-    let mut swapped = registration(&other, ISSUER, None, true);
+    let mut swapped = registration(&other, ISSUER, Some("acme"), true);
     swapped.keys.keys[0].common.key_id = Some(key.kid().into());
     assert_eq!(check(&grant, &[swapped]).unwrap_err(), Error::BadSignature);
     // No kid in the header: nothing to refetch for.
@@ -442,7 +455,7 @@ fn keys_come_only_from_the_matched_registration() {
 fn an_unknown_kid_verifies_after_refetching_the_rotated_keys() {
     let old = SigningKey::generate().unwrap();
     let new = SigningKey::generate().unwrap();
-    let mut regs = [registration(&old, ISSUER, None, true)];
+    let mut regs = [registration(&old, ISSUER, Some("acme"), true)];
     let grant = mint(&new, params()).unwrap();
     let guard = MemoryReplayGuard::default();
     let Err(Error::UnknownKey { registration }) = block_on(verify(&grant, &regs, &opts(), &guard))
@@ -534,9 +547,17 @@ fn managed_agents_shaped_grant() {
             "aud_tenant": "acme-prod"
         }),
     );
-    let c = check(&grant, &[registration(&key, iss, None, true)])
-        .unwrap()
-        .claims;
+    let c = check(
+        &grant,
+        &[registration(
+            &key,
+            iss,
+            Some("iss_abcdefghijklmnopqrstuv"),
+            true,
+        )],
+    )
+    .unwrap()
+    .claims;
     assert_eq!(c.scope.as_deref(), Some("tickets:read"));
     assert_eq!(c.nickname.as_deref(), Some("Ticket triage"));
     assert_eq!(c.extra["aud_tenant"], "acme-prod");
@@ -551,7 +572,7 @@ fn a_key_survives_pkcs8_and_keeps_its_kid() {
     assert_eq!(loaded.public_jwk(), key.public_jwk());
     // Signed by the loaded key, verified with the original's JWK.
     let grant = mint(&loaded, params()).unwrap();
-    assert!(check(&grant, &[registration(&key, ISSUER, None, true)]).is_ok());
+    assert!(check(&grant, &[registration(&key, ISSUER, Some("acme"), true)]).is_ok());
     assert_eq!(
         SigningKey::from_pkcs8(b"not a key").unwrap_err(),
         Error::Key
