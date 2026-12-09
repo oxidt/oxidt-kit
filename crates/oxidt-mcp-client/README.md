@@ -100,10 +100,13 @@ For an agent platform that holds a signed grant instead of a user's sign-in
   well-known locations), takes its **first** authorization server and reads that server's metadata.
   The issuer it states must equal the one named. It returns `resource`,
   `issuer` (the grant's `aud`), `token_endpoint` and whether the WAG grant
-  profile is listed.
+  profile is listed. `Error::NotOffered` also when the authorization server
+  lists `grant_types_supported` without jwt-bearer.
 - `wag::request_token(&server, &server.resource, assertion, scope)` posts the
   grant (no client id, no secret) and returns the token, its expiry and
   scope. No refresh token: when it expires, mint a new grant and call again.
+  `Error::Unavailable` (`temporarily_unavailable`, 503, 429) means try again
+  later with a new grant.
 
 Discovery is done here, not by rmcp: rmcp's metadata type requires an
 `authorization_endpoint`, which a grant-only authorization server does not

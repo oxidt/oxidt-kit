@@ -39,7 +39,10 @@ pub const GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:wag";
 pub enum Error {
     #[error("enter a public https server URL")]
     Url,
-    #[error("this server publishes no protected resource metadata")]
+    /// No protected resource metadata names the server, or its
+    /// authorization server lists `grant_types_supported` without
+    /// [`GRANT_TYPE_JWT_BEARER`]. No list at all is not taken as a refusal.
+    #[error("this server does not offer workload authorization grants")]
     NotOffered,
     #[error("could not discover the server's authorization server")]
     Discovery,
@@ -49,6 +52,10 @@ pub enum Error {
     Unreachable,
     #[error("the authorization server refused the grant")]
     Refused,
+    /// `temporarily_unavailable`, 503 or 429: mint a new grant and try again
+    /// later.
+    #[error("the authorization server is temporarily unavailable")]
+    Unavailable,
     #[error("the authorization server did not allow the requested scope")]
     Scope,
     #[error("the authorization server does not issue tokens for this resource")]
@@ -120,30 +127,39 @@ pub async fn discover(mcp_url: &str) -> Result<AuthorizationServer, Error> {
 async fn find(net: &Net, mcp: &Url) -> Result<AuthorizationServer, Error> {
     // Where the endpoint's 401 challenge points (RFC 9728 §5.1, as the MCP
     // spec asks). A pointer that cannot be fetched (not public https, not
-    // reachable) is passed over, as rmcp does.
+    // reachable) is passed over, as rmcp does; metadata it serves must name
+    // this server.
     let mut prm = match challenge(net, mcp).await? {
-        Some(advertised) => get_json(net, &advertised).await.ok().flatten(),
+        Some(advertised) => match get_json(net, &advertised).await.ok().flatten() {
+            Some(doc) if names(mcp, &doc) => Some(doc),
+            Some(_) => return Err(Error::Discovery),
+            None => None,
+        },
         None => None,
     };
-    // Then RFC 9728 §3.1 and the same fallbacks rmcp tries.
+    // Then RFC 9728 §3.1 and the same fallbacks rmcp tries. A guess that
+    // answers with anything but metadata for this server is passed over.
     for path in well_known(mcp.path(), "oauth-protected-resource") {
         if prm.is_some() {
             break;
         }
-        prm = get_json(net, &at(mcp, &path)).await?;
+        prm = get_json(net, &at(mcp, &path))
+            .await?
+            .filter(|doc| names(mcp, doc));
     }
     let prm = prm.ok_or(Error::NotOffered)?;
     let resource = prm["resource"].as_str().ok_or(Error::Discovery)?;
-    if !same_resource(mcp, &Url::parse(resource).map_err(|_| Error::Discovery)?) {
-        return Err(Error::Discovery);
-    }
     // The first one only, as the MCP spec and Claude do.
     let issuer = prm["authorization_servers"][0]
         .as_str()
         .ok_or(Error::Discovery)?;
     let base = Url::parse(issuer).map_err(|_| Error::Discovery)?;
     for candidate in authorization_server_metadata(&base) {
-        let Some(doc) = get_json(net, &candidate).await? else {
+        // A 200 without an issuer is not metadata: try the next location.
+        let Some(doc) = get_json(net, &candidate)
+            .await?
+            .filter(|doc| doc["issuer"].is_string())
+        else {
             continue;
         };
         // RFC 8414 §3.3: the issuer it states must be the one named. The
@@ -153,6 +169,15 @@ async fn find(net: &Net, mcp: &Url) -> Result<AuthorizationServer, Error> {
             return Err(Error::Issuer);
         }
         let token_endpoint = doc["token_endpoint"].as_str().ok_or(Error::Discovery)?;
+        // A grant sent where the list rules it out would only be refused.
+        // RFC 8414 reads a missing list as code and implicit only, but
+        // servers leave it out: that is not taken as a refusal.
+        if doc["grant_types_supported"]
+            .as_array()
+            .is_some_and(|grants| !grants.iter().any(|g| g == GRANT_TYPE_JWT_BEARER))
+        {
+            return Err(Error::NotOffered);
+        }
         let wag = doc["authorization_grant_profiles_supported"]
             .as_array()
             .is_some_and(|profiles| profiles.iter().any(|p| p == GRANT_PROFILE));
@@ -201,6 +226,9 @@ async fn post(
         }
         form.finish()
     };
+    // `expires_in` counts from when the server answered; counting from
+    // before asking errs on the early side.
+    let asked = SystemTime::now();
     let (url, client) = net.client(&server.token_endpoint).await?;
     let response = client
         .post(url)
@@ -210,11 +238,17 @@ async fn post(
         .send()
         .await
         .map_err(|_| Error::Unreachable)?;
-    let success = response.status().is_success();
+    let status = response.status();
     let body: Value = serde_json::from_slice(&read(response).await?).unwrap_or_default();
-    if !success {
-        // Only the protocol's own error code is read.
+    if !status.is_success() {
+        // Only the status and the protocol's own error code are read.
+        let busy = matches!(
+            status,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::TOO_MANY_REQUESTS
+        );
         return Err(match body["error"].as_str() {
+            _ if busy => Error::Unavailable,
+            Some("temporarily_unavailable") => Error::Unavailable,
             Some("invalid_scope") => Error::Scope,
             Some("invalid_target") => Error::Target,
             _ => Error::Refused,
@@ -235,7 +269,7 @@ async fn post(
     if !bearer || answer.expires_in == 0 {
         return Err(Error::Token);
     }
-    let expires_at = SystemTime::now()
+    let expires_at = asked
         .checked_add(Duration::from_secs(answer.expires_in))
         .ok_or(Error::Token)?;
     Ok(AccessToken {
@@ -247,11 +281,13 @@ async fn post(
 
 /// The `resource_metadata` URL in the MCP endpoint's 401 challenge, if it
 /// answers an unauthenticated GET with one. Only the status and headers are
-/// read: the body may be an endless event stream.
+/// read: the body may be an endless event stream. Streamable HTTP wants the
+/// GET to accept one, and a server may check that before authentication.
 async fn challenge(net: &Net, mcp: &Url) -> Result<Option<Url>, Error> {
     let (url, client) = net.client(mcp.as_str()).await?;
     let response = client
         .get(url)
+        .header("accept", "text/event-stream")
         .send()
         .await
         .map_err(|_| Error::Unreachable)?;
@@ -267,22 +303,51 @@ async fn challenge(net: &Net, mcp: &Url) -> Result<Option<Url>, Error> {
         .and_then(|metadata| mcp.join(&metadata).ok()))
 }
 
-/// The `resource_metadata` parameter of a `WWW-Authenticate` value, quoted
-/// or not.
+/// The `resource_metadata` parameter of the `Bearer` challenge in a
+/// `WWW-Authenticate` value (RFC 9110 §11.6.1): a token not followed by `=`
+/// starts a challenge, `name = value` is a parameter of the current one,
+/// and a value is a quoted string or (as servers send URLs) anything up to
+/// a comma or space. Malformed input gives `None`.
 fn resource_metadata(header: &str) -> Option<String> {
-    const KEY: &str = "resource_metadata=";
-    let start = header.to_ascii_lowercase().find(KEY)? + KEY.len();
-    let rest = header[start..].trim_start();
-    let Some(quoted) = rest.strip_prefix('"') else {
-        let token = rest.split([',', ' ']).next().unwrap_or_default();
-        return (!token.is_empty()).then(|| token.to_owned());
-    };
+    let mut rest = header;
+    let mut bearer = false;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        if name.is_empty() {
+            return None;
+        }
+        let Some(value) = after.trim_start_matches([' ', '\t']).strip_prefix('=') else {
+            bearer = name.eq_ignore_ascii_case("bearer");
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start_matches([' ', '\t']);
+        let (value, next) = match value.strip_prefix('"') {
+            Some(quoted) => quoted_string(quoted)?,
+            None => {
+                let end = value.find([',', ' ', '\t']).unwrap_or(value.len());
+                (value[..end].to_owned(), &value[end..])
+            }
+        };
+        if bearer && name.eq_ignore_ascii_case("resource_metadata") {
+            return (!value.is_empty()).then_some(value);
+        }
+        rest = next;
+    }
+}
+
+/// A quoted string's value, after its opening quote, and what follows it.
+fn quoted_string(s: &str) -> Option<(String, &str)> {
     let mut value = String::new();
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
         match c {
-            '"' => return Some(value),
-            '\\' => value.push(chars.next()?),
+            '"' => return Some((value, &s[i + 1..])),
+            '\\' => value.push(chars.next()?.1),
             c => value.push(c),
         }
     }
@@ -362,6 +427,14 @@ fn authorization_server_metadata(issuer: &Url) -> Vec<Url> {
     paths.iter().map(|path| at(issuer, path)).collect()
 }
 
+/// Protected resource metadata whose `resource` names this MCP server.
+fn names(mcp: &Url, prm: &Value) -> bool {
+    prm["resource"]
+        .as_str()
+        .and_then(|resource| Url::parse(resource).ok())
+        .is_some_and(|resource| same_resource(mcp, &resource))
+}
+
 /// The metadata's `resource` names this MCP server: the same origin, and the
 /// same path or a parent of it (rmcp's rule).
 fn same_resource(mcp: &Url, resource: &Url) -> bool {
@@ -383,7 +456,7 @@ mod tests {
 
     use axum::{
         Json, Router,
-        http::StatusCode,
+        http::{HeaderMap, StatusCode},
         response::IntoResponse,
         routing::{get, post as post_route},
     };
@@ -421,19 +494,49 @@ mod tests {
             doc["resource"] = json!(format!("{base}/{path}"));
             doc
         };
-        let (pointed, dangling, unfetchable) = (
+        let (pointed, dangling, unfetchable, guessed, elsewhere, mismatched) = (
             prm_for("challenged"),
             prm_for("dangling"),
             prm_for("unfetchable"),
+            prm_for("guessed"),
+            prm_for("elsewhere"),
+            prm_for("mismatched"),
         );
+        // Authorization servers that list only the code grant, or no grant
+        // types (behind a 200 that is not metadata), each for its own path.
+        let grant_lists = [
+            ("codeonly", Some(json!(["authorization_code"]))),
+            ("nolist", None),
+        ]
+        .map(|(name, grants)| {
+            let mut prm = prm_for(name);
+            prm["authorization_servers"] = json!([format!("{base}/{name}-auth")]);
+            let mut doc = json!({
+                "issuer": format!("{base}/{name}-auth"),
+                "token_endpoint": format!("{base}/auth/token"),
+            });
+            if let Some(grants) = grants {
+                doc["grant_types_supported"] = grants;
+            }
+            (name, prm, doc)
+        });
+        // Streamable HTTP's GET must accept an event stream; this server
+        // checks that before authentication.
         let challenge = |metadata: String| {
             let header = format!(r#"Bearer error="invalid_token", resource_metadata="{metadata}""#);
-            move || async move {
+            move |headers: HeaderMap| async move {
+                let sse = headers
+                    .get("accept")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains("text/event-stream"));
+                if !sse {
+                    return StatusCode::NOT_ACCEPTABLE.into_response();
+                }
                 (StatusCode::UNAUTHORIZED, [("www-authenticate", header)]).into_response()
             }
         };
         let requests = seen.clone();
-        let router = Router::new()
+        let mut router = Router::new()
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(move || async move { Json(prm) }),
@@ -463,6 +566,29 @@ mod tests {
                 "/.well-known/oauth-protected-resource/unfetchable",
                 get(move || async move { Json(unfetchable) }),
             )
+            // A 200 that is not metadata before the real one.
+            .route(
+                "/.well-known/oauth-protected-resource/guessed",
+                get(|| async { Json(json!({"error": "not_found"})) }),
+            )
+            .route(
+                "/guessed/.well-known/oauth-protected-resource",
+                get(move || async move { Json(guessed) }),
+            )
+            // Advertised metadata for another resource, valid metadata at
+            // the well-known path.
+            .route(
+                "/mismatched",
+                get(challenge(format!("{base}/meta/elsewhere"))),
+            )
+            .route(
+                "/meta/elsewhere",
+                get(move || async move { Json(elsewhere) }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mismatched",
+                get(move || async move { Json(mismatched) }),
+            )
             .route(
                 "/.well-known/oauth-authorization-server/auth",
                 get(move || async move { Json(metadata) }),
@@ -477,6 +603,21 @@ mod tests {
                     async move { (answer.0, Json(answer.1)).into_response() }
                 }),
             );
+        for (name, prm, doc) in grant_lists {
+            router = router
+                .route(
+                    &format!("/.well-known/oauth-protected-resource/{name}"),
+                    get(move || async move { Json(prm) }),
+                )
+                .route(
+                    &format!("/.well-known/oauth-authorization-server/{name}-auth"),
+                    get(|| async { Json(json!({"error": "not_found"})) }),
+                )
+                .route(
+                    &format!("/.well-known/openid-configuration/{name}-auth"),
+                    get(move || async move { Json(doc) }),
+                );
+        }
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (base, seen)
     }
@@ -543,6 +684,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_metadata_for_this_server_ends_the_search() {
+        let (base, _) = fake(None, ok()).await;
+        let mcp = Url::parse(&format!("{base}/guessed")).unwrap();
+        let server = find(&direct(), &mcp).await.unwrap();
+        assert_eq!(server.resource, format!("{base}/guessed"));
+        // What the challenge points at is not guessed: another resource
+        // there is an error.
+        let mcp = Url::parse(&format!("{base}/mismatched")).unwrap();
+        assert_eq!(find(&direct(), &mcp).await, Err(Error::Discovery));
+    }
+
+    #[tokio::test]
+    async fn a_grant_type_list_without_jwt_bearer_is_not_offered() {
+        let (base, _) = fake(None, ok()).await;
+        let codeonly = Url::parse(&format!("{base}/codeonly")).unwrap();
+        assert_eq!(find(&direct(), &codeonly).await, Err(Error::NotOffered));
+        // No list says nothing either way.
+        let nolist = Url::parse(&format!("{base}/nolist")).unwrap();
+        let server = find(&direct(), &nolist).await.unwrap();
+        assert_eq!(server.issuer, format!("{base}/nolist-auth"));
+        assert!(!server.wag);
+    }
+
+    #[tokio::test]
+    async fn the_lifetime_counts_from_before_the_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/token",
+            post_route(|| async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Json(ok().1)
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let server = AuthorizationServer {
+            resource: format!("{base}/mcp"),
+            issuer: base.clone(),
+            token_endpoint: format!("{base}/token"),
+            wag: true,
+        };
+        let before = SystemTime::now();
+        let token = post(&direct(), &server, &server.resource, "a.b.c", None)
+            .await
+            .unwrap();
+        assert!(token.expires_at >= before + Duration::from_secs(300));
+        assert!(token.expires_at < before + Duration::from_millis(300_100));
+    }
+
     #[test]
     fn the_challenges_resource_metadata_is_read() {
         for (header, expected) in [
@@ -555,6 +746,38 @@ mod tests {
                 Some("https://a.example.com/m"),
             ),
             (r#"Bearer resource_metadata="a\"b""#, Some(r#"a"b"#)),
+            (
+                "Bearer resource_metadata = \"https://a.example.com/m\"",
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Bearer realm="a, resource_metadata=\"https://evil.example.com\"", resource_metadata="https://a.example.com/m""#,
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Basic realm="x", resource_metadata="https://evil.example.com", Bearer resource_metadata="https://a.example.com/m""#,
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Negotiate abc==, Bearer resource_metadata="https://a.example.com/m""#,
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Basic realm="resource_metadata=https://evil.example.com""#,
+                None,
+            ),
+            (
+                r#"Basic resource_metadata="https://evil.example.com""#,
+                None,
+            ),
+            (
+                r#"Bearer xresource_metadata="https://evil.example.com""#,
+                None,
+            ),
+            (
+                r#"Bearer error_description="resource_metadata=https://evil.example.com""#,
+                None,
+            ),
             (r#"Bearer error="invalid_token""#, None),
             (r#"Bearer resource_metadata="unterminated"#, None),
             ("Bearer resource_metadata=", None),
@@ -667,6 +890,24 @@ mod tests {
             (
                 (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"})),
                 Error::Refused,
+            ),
+            (
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "temporarily_unavailable"}),
+                ),
+                Error::Unavailable,
+            ),
+            (
+                (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+                Error::Unavailable,
+            ),
+            (
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({"error": "invalid_grant"}),
+                ),
+                Error::Unavailable,
             ),
             (
                 (
