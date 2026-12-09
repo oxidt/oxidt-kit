@@ -3,7 +3,7 @@
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
     errors::ErrorKind,
-    jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm, PublicKeyUse},
+    jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
 
@@ -25,7 +25,9 @@ pub struct IssuerRegistration {
     /// **every** Claude Tag organization.
     pub tenant: Option<String>,
     /// Reject a grant whose `typ` is not `oauth-wag+jwt`, as the draft
-    /// requires. Claude Tag documents no `typ`: set `false` for it.
+    /// requires. Claude Tag documents no `typ`: set `false` for it. `false`
+    /// also accepts the generic `JWT`, but still refuses any other `typ`, so
+    /// another kind of token from the same keys is not taken for a grant.
     pub require_typ: bool,
 }
 
@@ -105,8 +107,9 @@ struct Unverified {
 }
 
 /// Verify a grant (draft §6.1). In order: exactly one registration matches
-/// `iss` and `tenant`; `typ` when the registration requires it; ES256; the
-/// `kid` names a P-256 key of that registration; the signature; `aud`;
+/// `iss` and `tenant`; `typ` (see [`IssuerRegistration::require_typ`]); no
+/// `crit` header, as no extension is supported; ES256; the `kid` names a
+/// P-256 key of that registration, usable to verify; the signature; `aud`;
 /// `exp`, `nbf` and `iat` with leeway; `exp - iat` within `max_lifetime`;
 /// and last, so a refused grant uses up nothing, the `jti` with `replay`.
 pub async fn verify(
@@ -128,8 +131,16 @@ pub async fn verify(
     }
 
     let header = peek.header;
-    if registration.require_typ && !header.typ.as_deref().is_some_and(is_wag_type) {
+    let typ_ok = match header.typ.as_deref() {
+        Some(typ) => is_type(typ, JWT_TYPE) || (!registration.require_typ && is_type(typ, "JWT")),
+        None => !registration.require_typ,
+    };
+    if !typ_ok {
         return Err(Error::WrongType);
+    }
+    // RFC 7515 §4.1.11: an extension this verifier does not understand.
+    if header.crit.as_ref().is_some_and(|crit| !crit.is_empty()) {
+        return Err(Error::Malformed);
     }
     if header.alg != Algorithm::ES256 {
         return Err(Error::UnsupportedAlgorithm);
@@ -148,7 +159,12 @@ pub async fn verify(
         .public_key_use
         .as_ref()
         .is_none_or(|u| *u == PublicKeyUse::Signature);
-    if !(p256 && es256 && signs) {
+    let verifies = jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+    if !(p256 && es256 && signs && verifies) {
         return Err(Error::UnusableKey);
     }
     let key = DecodingKey::from_jwk(jwk).map_err(|_| Error::UnusableKey)?;
@@ -209,12 +225,12 @@ pub async fn verify(
 
 /// RFC 7515 §4.1.9: compared without regard to case, and `application/`
 /// may be left out.
-fn is_wag_type(typ: &str) -> bool {
+fn is_type(typ: &str, expected: &str) -> bool {
     let bare = match typ.get(..12) {
         Some(prefix) if prefix.eq_ignore_ascii_case("application/") => &typ[12..],
         _ => typ,
     };
-    bare.eq_ignore_ascii_case(JWT_TYPE)
+    bare.eq_ignore_ascii_case(expected)
 }
 
 #[cfg(test)]

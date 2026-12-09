@@ -97,10 +97,18 @@ pub struct MintParams {
     pub extra: Map<String, Value>,
 }
 
-/// Sign a grant with a fresh random `jti`.
+/// Sign a grant with a fresh random `jti`. [`Error::Malformed`] when `iss`
+/// is not an https URL without query or fragment, or `sub` or `aud` is
+/// empty: a verifier would refuse it.
 pub fn mint(key: &SigningKey, params: MintParams) -> Result<String, Error> {
     if !(1..=MAX_MINT_TTL).contains(&params.ttl) {
         return Err(Error::Lifetime);
+    }
+    let https = params.iss.strip_prefix("https://").is_some_and(|rest| {
+        !rest.is_empty() && !rest.starts_with('/') && !rest.contains(['?', '#'])
+    });
+    if !https || params.sub.is_empty() || params.aud.is_empty() {
+        return Err(Error::Malformed);
     }
     let mut jti = [0u8; 16];
     rand::fill(&mut jti).map_err(|_| Error::Key)?;

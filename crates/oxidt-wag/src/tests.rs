@@ -1,7 +1,7 @@
 use std::task::{Context, Poll, Waker};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{EncodingKey, Header};
+use jsonwebtoken::{EncodingKey, Header, jwk::KeyOperations};
 use serde_json::{Value, json};
 
 use super::*;
@@ -128,6 +128,43 @@ fn mint_bounds_ttl_and_nickname_and_keeps_typed_claims() {
 }
 
 #[test]
+fn mint_refuses_a_grant_without_its_identity() {
+    let key = SigningKey::generate().unwrap();
+    for p in [
+        MintParams {
+            iss: String::new(),
+            ..params()
+        },
+        MintParams {
+            sub: String::new(),
+            ..params()
+        },
+        MintParams {
+            aud: String::new(),
+            ..params()
+        },
+        MintParams {
+            iss: "http://platform.example.com".into(),
+            ..params()
+        },
+        MintParams {
+            iss: "https://".into(),
+            ..params()
+        },
+        MintParams {
+            iss: "https://platform.example.com/a?b=c".into(),
+            ..params()
+        },
+        MintParams {
+            iss: "https://platform.example.com/a#b".into(),
+            ..params()
+        },
+    ] {
+        assert_eq!(mint(&key, p).unwrap_err(), Error::Malformed);
+    }
+}
+
+#[test]
 fn typ_is_required_unless_the_registration_waives_it() {
     let key = SigningKey::generate().unwrap();
     let strict = [registration(&key, ISSUER, None, true)];
@@ -145,9 +182,53 @@ fn typ_is_required_unless_the_registration_waives_it() {
         );
     }
     let lax = [registration(&key, ISSUER, None, false)];
-    for typ in [None, Some("JWT")] {
-        assert!(check(&signed(&key, typ, claims(ISSUER)), &lax).is_ok());
+    for typ in [
+        None,
+        Some("JWT"),
+        Some("jwt"),
+        Some("application/JWT"),
+        Some("oauth-wag+jwt"),
+    ] {
+        assert!(
+            check(&signed(&key, typ, claims(ISSUER)), &lax).is_ok(),
+            "{typ:?}"
+        );
     }
+    // Waived means absent or generic, not another profile's token.
+    for typ in ["at+jwt", "oauth-id-jag+jwt", "application/at+jwt"] {
+        assert_eq!(
+            check(&signed(&key, Some(typ), claims(ISSUER)), &lax).unwrap_err(),
+            Error::WrongType,
+            "{typ}"
+        );
+    }
+}
+
+#[test]
+fn critical_header_extensions_are_refused() {
+    let key = SigningKey::generate().unwrap();
+    let regs = [registration(&key, ISSUER, None, true)];
+    let mut header = Header::new(Algorithm::ES256);
+    header.typ = Some("oauth-wag+jwt".into());
+    header.kid = Some(key.kid().into());
+    header.crit = Some(vec!["exp".into()]);
+    let critical = sign(&key, &header, &claims(ISSUER)).unwrap();
+    assert_eq!(check(&critical, &regs).unwrap_err(), Error::Malformed);
+}
+
+#[test]
+fn a_key_restricted_to_other_operations_is_unusable() {
+    let key = SigningKey::generate().unwrap();
+    let grant = mint(&key, params()).unwrap();
+    let mut reg = registration(&key, ISSUER, None, true);
+    reg.keys.keys[0].common.public_key_use = None;
+    reg.keys.keys[0].common.key_operations = Some(vec![KeyOperations::Encrypt]);
+    assert_eq!(
+        check(&grant, std::slice::from_ref(&reg)).unwrap_err(),
+        Error::UnusableKey
+    );
+    reg.keys.keys[0].common.key_operations = Some(vec![KeyOperations::Verify]);
+    assert!(check(&grant, &[reg]).is_ok());
 }
 
 #[test]

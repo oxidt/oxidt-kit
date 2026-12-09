@@ -53,8 +53,9 @@ match oxidt_wag::verify(assertion, &registrations, &opts, &replay_store).await {
 
 The checks, in order: exactly one registration matches `iss` (exact string)
 and, when it names one, `tenant`; `typ` is `oauth-wag+jwt` when the
-registration requires it; ES256 only; the `kid` names a P-256 key of *that*
-registration; the signature; `aud` is a string or one-element array equal to
+registration requires it, else absent, `JWT` or `oauth-wag+jwt`; no `crit`
+header; ES256 only; the `kid` names a P-256 key of *that* registration whose
+`use` and `key_ops`, when present, allow verifying; the signature; `aud` is a string or one-element array equal to
 `expected_aud`; `exp`, `nbf`, `iat` against `now` with leeway; `exp - iat`
 ≤ `max_lifetime`; and last, `jti` through the app's `ReplayGuard`.
 
