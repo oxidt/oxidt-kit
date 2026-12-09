@@ -1,7 +1,9 @@
 //! Properties of the OAuth boundary: an authorization code only ever goes to
 //! a callback on the allowlist, comes back to it with its parameters intact,
 //! a real client's PKCE challenge is never refused, and scopes are granted
-//! exactly as asked.
+//! exactly as asked. With `wag`, a grant's access token is for one of the
+//! server's resources and never for more scope than the grant and the
+//! server allow.
 
 use ephyra::prelude::*;
 use ephyra::{Config, check};
@@ -217,4 +219,178 @@ fn scopes_are_granted_exactly_as_asked() {
         }
     })
     .assert_passed();
+}
+
+#[cfg(feature = "wag")]
+mod wag {
+    use std::sync::OnceLock;
+    use std::task::{Context, Poll, Waker};
+
+    use ephyra::prelude::*;
+    use ephyra::{Config, check};
+    use oxidt_mcp_oauth::Scopes;
+    use oxidt_mcp_oauth::wag::{Refused, Request, exchange};
+    use oxidt_wag::{
+        DEFAULT_LEEWAY, DEFAULT_MAX_LIFETIME, GRANT_TYPE_JWT_BEARER, IssuerRegistration,
+        MemoryReplayGuard, MintParams, SigningKey, VerifyOptions, jwks, mint,
+    };
+
+    const AS: &str = "https://as.example.com";
+    const ISSUER: &str = "https://platform.example.com/agents";
+    const NOW: i64 = 1_796_745_600;
+    const RESOURCES: [&str; 4] = [
+        "https://as.example.com/mcp",
+        "https://as.example.com/mcp2",
+        "https://as.example.com/other",
+        "https://evil.example.com/mcp",
+    ];
+
+    /// The memory guard is always ready: no runtime needed.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the replay guard never waits"),
+        }
+    }
+
+    fn key() -> &'static SigningKey {
+        static KEY: OnceLock<SigningKey> = OnceLock::new();
+        KEY.get_or_init(|| SigningKey::generate().unwrap())
+    }
+
+    /// A few words from a small pool, so they often line up.
+    fn words(g: &mut Source) -> String {
+        let words: Vec<&str> = (0..g.int(0usize..=3))
+            .map(|_| *g.pick(&["mcp", "tickets:read", "admin"]))
+            .collect();
+        words.join(g.pick(&[" ", "  "]))
+    }
+
+    fn some_of(g: &mut Source, pool: &[&str]) -> Vec<String> {
+        pool.iter()
+            .filter(|_| g.bool())
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        claim_scope: Option<String>,
+        request: Request,
+        scopes: Scopes,
+        resources: Vec<&'static str>,
+    }
+
+    fn case(g: &mut Source) -> Case {
+        let n = *g.weighted(&[(1, 0usize), (6, 1), (3, 2), (1, 3)]);
+        let resources: Vec<&str> = RESOURCES[..3]
+            .iter()
+            .copied()
+            .skip(g.int(0..=3 - n))
+            .take(n)
+            .collect();
+        let resource = match g.int(0u8..=9) {
+            0..=2 => None,
+            3 => Some(*g.pick(&RESOURCES)),
+            _ if resources.is_empty() => Some(*g.pick(&RESOURCES)),
+            _ => Some(*g.pick(&resources)),
+        };
+        let claim_scope = g.bool_with(0.6).then(|| words(g));
+        let request = Request {
+            grant_type: GRANT_TYPE_JWT_BEARER.into(),
+            assertion: String::new(),
+            resource: resource.map(Into::into),
+            scope: g.bool_with(0.5).then(|| words(g)),
+        };
+        let scopes = Scopes {
+            required: if g.bool_with(0.8) {
+                vec!["mcp".into()]
+            } else {
+                some_of(g, &["mcp", "tickets:read"])
+            },
+            optional: some_of(g, &["tickets:read", "admin"]),
+        };
+        Case {
+            claim_scope,
+            request,
+            scopes,
+            resources,
+        }
+    }
+
+    /// A request `resource` not among the server's is `invalid_target`, as
+    /// is a missing one unless there is exactly one, which it then means.
+    /// On success the scope granted is within the grant's `scope` claim
+    /// (when it has one) and within the server's scopes.
+    #[test]
+    fn a_wag_token_stays_within_its_resource_and_scopes() {
+        let registrations = [IssuerRegistration {
+            issuer: ISSUER.into(),
+            keys: jwks(&[key().public_jwk()]),
+            tenant: None,
+            require_typ: true,
+        }];
+        let opts = VerifyOptions {
+            expected_aud: AS.into(),
+            now: NOW,
+            leeway: DEFAULT_LEEWAY,
+            max_lifetime: DEFAULT_MAX_LIFETIME,
+        };
+        check(&Config::default().name("wag_exchange"), case, |c: Case| {
+            let params = MintParams {
+                iss: ISSUER.into(),
+                sub: "agent-1".into(),
+                aud: AS.into(),
+                now: NOW,
+                ttl: 45,
+                scope: c.claim_scope.clone(),
+                ..Default::default()
+            };
+            let mut request = c.request.clone();
+            request.assertion = mint(key(), params).unwrap();
+            let result = block_on(exchange(
+                &request,
+                &c.resources,
+                &c.scopes,
+                &registrations,
+                &opts,
+                &MemoryReplayGuard::default(),
+            ));
+            label(match &result {
+                Ok(_) => "accepted",
+                Err(Refused::Request(e)) => e.error,
+                Err(Refused::Grant(_)) => "grant",
+            });
+            let target = match request.resource.as_deref() {
+                Some(asked) => c.resources.contains(&asked).then_some(asked),
+                None => match c.resources[..] {
+                    [only] => Some(only),
+                    _ => None,
+                },
+            };
+            let Some(target) = target else {
+                assert!(
+                    matches!(&result, Err(Refused::Request(e)) if e.error == "invalid_target"),
+                    "{result:?}"
+                );
+                return;
+            };
+            let Ok(accepted) = result else {
+                return;
+            };
+            assert_eq!(accepted.resource, target);
+            let allowed: Vec<&String> =
+                c.scopes.required.iter().chain(&c.scopes.optional).collect();
+            for granted in &accepted.scope {
+                assert!(allowed.contains(&granted), "{granted} is not the server's");
+                if let Some(claim) = &c.claim_scope {
+                    assert!(
+                        claim.split_whitespace().any(|s| s == granted),
+                        "{granted} is not in the grant's {claim:?}"
+                    );
+                }
+            }
+        })
+        .assert_passed();
+    }
 }
