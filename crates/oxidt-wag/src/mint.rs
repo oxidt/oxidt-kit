@@ -102,9 +102,14 @@ pub fn mint(key: &SigningKey, params: MintParams) -> Result<String, Error> {
     }
     // The parser forgives `https:host` and `https:///host`; the prefix
     // check does not. The claim stays the string as given.
-    let https = params.iss.strip_prefix("https://").is_some_and(|rest| {
-        !rest.is_empty() && !rest.starts_with('/') && !rest.contains(['?', '#'])
-    });
+    let https = params.iss.starts_with("https://")
+        && !params.iss["https://".len()..].starts_with('/')
+        && url::Url::parse(&params.iss).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| !host.is_empty())
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
     if !https || params.sub.is_empty() || params.aud.is_empty() {
         return Err(Error::Malformed);
     }

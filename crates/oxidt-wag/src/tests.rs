@@ -159,7 +159,24 @@ fn mint_refuses_a_grant_without_its_identity() {
             iss: "https://platform.example.com/a#b".into(),
             ..params()
         },
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        [
+            "https://not a host/agents",
+            "https://:443",
+            "https://platform.example.com/?",
+            "https://platform.example.com/#",
+            "https:platform.example.com",
+            "https:///platform.example.com",
+            "https:\\\\platform.example.com",
+            "HTTPS://platform.example.com",
+        ]
+        .map(|iss| MintParams {
+            iss: iss.into(),
+            ..params()
+        }),
+    ) {
         assert_eq!(mint(&key, p).unwrap_err(), Error::Malformed);
     }
 }
