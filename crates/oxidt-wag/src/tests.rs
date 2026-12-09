@@ -171,6 +171,10 @@ fn mint_refuses_a_grant_without_its_identity() {
             "https:///platform.example.com",
             "https:\\\\platform.example.com",
             "HTTPS://platform.example.com",
+            // The URL parser drops these; the claim would keep them.
+            "https://platform.example.com/ ",
+            "https://platform.example.com/\tagents",
+            "https://platform.\nexample.com",
         ]
         .map(|iss| MintParams {
             iss: iss.into(),

@@ -100,10 +100,14 @@ pub fn mint(key: &SigningKey, params: MintParams) -> Result<String, Error> {
     if !(1..=MAX_MINT_TTL).contains(&params.ttl) {
         return Err(Error::Lifetime);
     }
-    // The parser forgives `https:host` and `https:///host`; the prefix
-    // check does not. The claim stays the string as given.
+    // The parser forgives `https:host` and `https:///host`, and drops
+    // whitespace and control characters; these checks do not. The claim
+    // stays the string as given.
     let https = params.iss.starts_with("https://")
         && !params.iss["https://".len()..].starts_with('/')
+        && !params
+            .iss
+            .contains(|c: char| c.is_whitespace() || c.is_control())
         && url::Url::parse(&params.iss).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str().is_some_and(|host| !host.is_empty())
