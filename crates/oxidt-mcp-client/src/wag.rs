@@ -307,14 +307,16 @@ async fn challenge(net: &Net, mcp: &Url) -> Result<Option<Url>, Error> {
 /// `WWW-Authenticate` value (RFC 9110 §11.6.1): a token not followed by `=`
 /// starts a challenge, `name = value` is a parameter of the current one,
 /// and a value is a quoted string or (as servers send URLs) anything up to
-/// a comma or space. Malformed input gives `None`.
+/// a comma or space. Another scheme's token68 credentials read as a token
+/// (they may hold `/`, which a token does not) or a parameter. Malformed
+/// input gives `None`.
 fn resource_metadata(header: &str) -> Option<String> {
     let mut rest = header;
     let mut bearer = false;
     loop {
         rest = rest.trim_start_matches([' ', '\t', ',']);
         let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)))
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "!#$%&'*+-./^_`|~".contains(c)))
             .unwrap_or(rest.len());
         let (name, after) = rest.split_at(end);
         if name.is_empty() {
@@ -760,6 +762,15 @@ mod tests {
             ),
             (
                 r#"Negotiate abc==, Bearer resource_metadata="https://a.example.com/m""#,
+                Some("https://a.example.com/m"),
+            ),
+            // A token68 may hold `/`, which no token does.
+            (
+                r#"Negotiate a/b, Bearer resource_metadata="https://a.example.com/m""#,
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Negotiate /+.-+00+0.+, Bearer resource_metadata="https://a.example.com/m""#,
                 Some("https://a.example.com/m"),
             ),
             (
