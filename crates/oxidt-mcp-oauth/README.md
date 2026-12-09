@@ -87,6 +87,30 @@ match authorize::validate(&req, &client.redirect_uris, &allowlist, &scopes, Some
   via `oxidt_crypto::verify_pkce_s256` (constant time), resource must match
   when bound (`invalid_target`).
 
+## Workload Authorization Grants (feature `wag`, experimental)
+
+Agents of a trusted platform (Claude Managed Agents, Claude Tag, …) post a
+short-lived JWT their platform signed and get an access token, with no client
+registration and no refresh token. Draft-02 via
+[`oxidt-wag`](../oxidt-wag), re-exported as `wag::oxidt_wag`.
+
+- `wag::advertise(&mut doc)` adds the `jwt-bearer` grant type and
+  `authorization_grant_profiles_supported` to the metadata document. Without
+  it the document is unchanged.
+- At the token endpoint, when `grant_type` is
+  `urn:ietf:params:oauth:grant-type:jwt-bearer`, `wag::exchange` checks the
+  request and the grant and returns the agent (`iss` + `sub`, `tenant`, the
+  issuer's claims), the resource and the scope to issue a token for.
+  It is `async` (the replay store is the app's and may be remote), so this
+  part is not pure: `now` is still passed in.
+- `resource` must be one of the app's MCP resource URIs (`invalid_target`); a
+  missing one is accepted only when the app has exactly one.
+- Scope: the `scope` parameter, else the grant's `scope` claim, else the
+  required scopes; the parameter may not go beyond the claim; then
+  `Scopes::validate_scope` (`invalid_scope`).
+- `Refused::Grant(UnknownKey { registration })` means refetch that issuer's
+  JWKS and try once more; every other refusal goes out as its `OAuthError`.
+
 ## RFCs
 
 6749 (OAuth 2.0), 7591 (dynamic client registration), 7636 (PKCE), 8414

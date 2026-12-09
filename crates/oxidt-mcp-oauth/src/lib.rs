@@ -23,6 +23,10 @@
 //! - `POST /oauth/token`                                — [`token::parse`], [`token::verify_code_exchange`]
 //! - the MCP endpoint's 401                             — [`challenge::www_authenticate`]
 //!
+//! With feature `wag` (experimental), the token endpoint also accepts
+//! Workload Authorization Grants from agent platforms: [`wag::advertise`]
+//! for the metadata, [`wag::exchange`] for the request.
+//!
 //! No clock is read inside the crate: expiry checks take `now` (Unix seconds).
 
 mod allowlist;
@@ -33,6 +37,8 @@ pub mod metadata;
 pub mod register;
 mod scope;
 pub mod token;
+#[cfg(feature = "wag")]
+pub mod wag;
 
 pub use allowlist::{Allowlist, LoopbackHttp};
 pub use error::OAuthError;
