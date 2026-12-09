@@ -19,7 +19,7 @@ use crate::{Claims, Error, JWT_TYPE, MAX_MINT_TTL, MAX_NICKNAME};
 /// An issuer's P-256 signing key. Its `kid` is the RFC 7638 thumbprint of
 /// the public key, so it is the same every time the key is loaded.
 pub struct SigningKey {
-    pkcs8: Vec<u8>,
+    /// Holds the only copy of the PKCS#8 bytes, zeroized on drop.
     key: EncodingKey,
     jwk: Jwk,
 }
@@ -54,16 +54,12 @@ impl SigningKey {
         jwk.common.key_id = Some(kid);
         jwk.common.public_key_use = Some(PublicKeyUse::Signature);
         jwk.common.key_algorithm = Some(KeyAlgorithm::ES256);
-        Ok(Self {
-            pkcs8: der.to_vec(),
-            key,
-            jwk,
-        })
+        Ok(Self { key, jwk })
     }
 
     /// The private key as PKCS#8 DER. Seal it before storing it.
     pub fn to_pkcs8(&self) -> &[u8] {
-        &self.pkcs8
+        self.key.as_bytes()
     }
 
     pub fn kid(&self) -> &str {
@@ -104,6 +100,8 @@ pub fn mint(key: &SigningKey, params: MintParams) -> Result<String, Error> {
     if !(1..=MAX_MINT_TTL).contains(&params.ttl) {
         return Err(Error::Lifetime);
     }
+    // The parser forgives `https:host` and `https:///host`; the prefix
+    // check does not. The claim stays the string as given.
     let https = params.iss.strip_prefix("https://").is_some_and(|rest| {
         !rest.is_empty() && !rest.starts_with('/') && !rest.contains(['?', '#'])
     });
