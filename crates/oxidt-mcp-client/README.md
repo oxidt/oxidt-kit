@@ -95,8 +95,9 @@ categories; provider response bodies never reach a message.
 For an agent platform that holds a signed grant instead of a user's sign-in
 (draft-carleton-workload-authz-grant-02; implies `oauth`):
 
-- `wag::discover(url)` reads the MCP server's protected resource metadata,
-  takes its **first** authorization server and reads that server's metadata.
+- `wag::discover(url)` reads the MCP server's protected resource metadata
+  (where its 401 `WWW-Authenticate` `resource_metadata` points, else the
+  well-known locations), takes its **first** authorization server and reads that server's metadata.
   The issuer it states must equal the one named. It returns `resource`,
   `issuer` (the grant's `aud`), `token_endpoint` and whether the WAG grant
   profile is listed.

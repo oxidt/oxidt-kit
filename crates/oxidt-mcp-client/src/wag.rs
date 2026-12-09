@@ -3,7 +3,8 @@
 //! client registration, no refresh token. **Experimental**: follows
 //! draft-carleton-workload-authz-grant-02 and will change with it.
 //!
-//! 1. [`discover`] reads the MCP server's protected resource metadata, takes
+//! 1. [`discover`] reads the MCP server's protected resource metadata (where
+//!    its 401 challenge points, else the well-known locations), takes
 //!    its first authorization server, and reads that server's metadata. The
 //!    [`AuthorizationServer::issuer`] it returns is the `aud` of the grant to
 //!    mint (with `oxidt-wag` or the platform's own signer).
@@ -117,10 +118,17 @@ pub async fn discover(mcp_url: &str) -> Result<AuthorizationServer, Error> {
 }
 
 async fn find(net: &Net, mcp: &Url) -> Result<AuthorizationServer, Error> {
-    // RFC 9728 §3.1, then the same fallbacks rmcp tries.
+    // Where the endpoint's 401 challenge points (RFC 9728 §5.1, as the MCP
+    // spec asks), then RFC 9728 §3.1 and the same fallbacks rmcp tries.
+    let mut candidates: Vec<Url> = challenge(net, mcp).await?.into_iter().collect();
+    candidates.extend(
+        well_known(mcp.path(), "oauth-protected-resource")
+            .iter()
+            .map(|path| at(mcp, path)),
+    );
     let mut prm = None;
-    for path in well_known(mcp.path(), "oauth-protected-resource") {
-        if let Some(doc) = get_json(net, &at(mcp, &path)).await? {
+    for candidate in &candidates {
+        if let Some(doc) = get_json(net, candidate).await? {
             prm = Some(doc);
             break;
         }
@@ -183,19 +191,23 @@ async fn post(
     assertion: &str,
     scope: Option<&str>,
 ) -> Result<AccessToken, Error> {
-    let mut form = url::form_urlencoded::Serializer::new(String::new());
-    form.append_pair("grant_type", GRANT_TYPE_JWT_BEARER)
-        .append_pair("assertion", assertion)
-        .append_pair("resource", resource);
-    if let Some(scope) = scope {
-        form.append_pair("scope", scope);
-    }
+    // Finished before the first await: the serializer is not `Send`.
+    let body = {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", GRANT_TYPE_JWT_BEARER)
+            .append_pair("assertion", assertion)
+            .append_pair("resource", resource);
+        if let Some(scope) = scope {
+            form.append_pair("scope", scope);
+        }
+        form.finish()
+    };
     let (url, client) = net.client(&server.token_endpoint).await?;
     let response = client
         .post(url)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
-        .body(form.finish())
+        .body(body)
         .send()
         .await
         .map_err(|_| Error::Unreachable)?;
@@ -232,6 +244,50 @@ async fn post(
         expires_at,
         scope: answer.scope,
     })
+}
+
+/// The `resource_metadata` URL in the MCP endpoint's 401 challenge, if it
+/// answers an unauthenticated GET with one. Only the status and headers are
+/// read: the body may be an endless event stream.
+async fn challenge(net: &Net, mcp: &Url) -> Result<Option<Url>, Error> {
+    let (url, client) = net.client(mcp.as_str()).await?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| Error::Unreachable)?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(None);
+    }
+    Ok(response
+        .headers()
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(resource_metadata)
+        .and_then(|metadata| mcp.join(&metadata).ok()))
+}
+
+/// The `resource_metadata` parameter of a `WWW-Authenticate` value, quoted
+/// or not.
+fn resource_metadata(header: &str) -> Option<String> {
+    const KEY: &str = "resource_metadata=";
+    let start = header.to_ascii_lowercase().find(KEY)? + KEY.len();
+    let rest = header[start..].trim_start();
+    let Some(quoted) = rest.strip_prefix('"') else {
+        let token = rest.split([',', ' ']).next().unwrap_or_default();
+        return (!token.is_empty()).then(|| token.to_owned());
+    };
+    let mut value = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => value.push(chars.next()?),
+            c => value.push(c),
+        }
+    }
+    None
 }
 
 /// A JSON object from a 200, `None` for any other status or a body that is
@@ -358,11 +414,39 @@ mod tests {
             "grant_types_supported": [GRANT_TYPE_JWT_BEARER],
             "authorization_grant_profiles_supported": [GRANT_PROFILE],
         });
+        // Two more MCP endpoints that answer 401: one points at metadata
+        // outside the well-known paths, one at nothing, its metadata being
+        // at the well-known path.
+        let prm_for = |path: &str| {
+            let mut doc = prm.clone();
+            doc["resource"] = json!(format!("{base}/{path}"));
+            doc
+        };
+        let (pointed, dangling) = (prm_for("challenged"), prm_for("dangling"));
+        let challenge = |metadata: String| {
+            let header = format!(r#"Bearer error="invalid_token", resource_metadata="{metadata}""#);
+            move || async move {
+                (StatusCode::UNAUTHORIZED, [("www-authenticate", header)]).into_response()
+            }
+        };
         let requests = seen.clone();
         let router = Router::new()
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(move || async move { Json(prm) }),
+            )
+            .route(
+                "/challenged",
+                get(challenge(format!("{base}/meta/challenged"))),
+            )
+            .route(
+                "/meta/challenged",
+                get(move || async move { Json(pointed) }),
+            )
+            .route("/dangling", get(challenge(format!("{base}/meta/gone"))))
+            .route(
+                "/.well-known/oauth-protected-resource/dangling",
+                get(move || async move { Json(dangling) }),
             )
             .route(
                 "/.well-known/oauth-authorization-server/auth",
@@ -426,6 +510,39 @@ mod tests {
         .collect();
         // No client_id, no secret.
         assert_eq!(form, expected);
+    }
+
+    #[tokio::test]
+    async fn the_endpoints_401_challenge_points_at_its_metadata() {
+        let (base, _) = fake(None, ok()).await;
+        let mcp = Url::parse(&format!("{base}/challenged")).unwrap();
+        let server = find(&direct(), &mcp).await.unwrap();
+        assert_eq!(server.resource, format!("{base}/challenged"));
+        assert_eq!(server.issuer, format!("{base}/auth"));
+        // A pointer to nothing falls back to the well-known paths.
+        let mcp = Url::parse(&format!("{base}/dangling")).unwrap();
+        let server = find(&direct(), &mcp).await.unwrap();
+        assert_eq!(server.resource, format!("{base}/dangling"));
+    }
+
+    #[test]
+    fn the_challenges_resource_metadata_is_read() {
+        for (header, expected) in [
+            (
+                r#"Bearer resource_metadata="https://a.example.com/m", scope="mcp""#,
+                Some("https://a.example.com/m"),
+            ),
+            (
+                r#"Basic realm="x", Bearer Resource_Metadata=https://a.example.com/m"#,
+                Some("https://a.example.com/m"),
+            ),
+            (r#"Bearer resource_metadata="a\"b""#, Some(r#"a"b"#)),
+            (r#"Bearer error="invalid_token""#, None),
+            (r#"Bearer resource_metadata="unterminated"#, None),
+            ("Bearer resource_metadata=", None),
+        ] {
+            assert_eq!(resource_metadata(header).as_deref(), expected, "{header}");
+        }
     }
 
     #[test]
@@ -575,6 +692,19 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_public_futures_can_be_spawned() {
+        fn send<T: Send>(_: T) {}
+        let server = AuthorizationServer {
+            resource: String::new(),
+            issuer: String::new(),
+            token_endpoint: String::new(),
+            wag: true,
+        };
+        send(discover(""));
+        send(request_token(&server, "", "", None));
     }
 
     #[tokio::test]
