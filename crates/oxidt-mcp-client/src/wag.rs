@@ -309,8 +309,9 @@ async fn challenge(net: &Net, mcp: &Url) -> Result<Option<Url>, Error> {
 /// and a value is a quoted string or (as servers send URLs) anything up to
 /// a comma or space. Another scheme's token68 credentials read as a token
 /// (they may hold `/`, which a token does not) or a parameter. Malformed
-/// input gives `None`.
-fn resource_metadata(header: &str) -> Option<String> {
+/// input gives `None`. Public only for the property tests.
+#[doc(hidden)]
+pub fn resource_metadata(header: &str) -> Option<String> {
     let mut rest = header;
     let mut bearer = false;
     loop {

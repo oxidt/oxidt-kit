@@ -3323,6 +3323,7 @@ name = "oxidt-mcp-client"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ephyra",
  "http",
  "oxidt-egress",
  "reqwest 0.13.4",

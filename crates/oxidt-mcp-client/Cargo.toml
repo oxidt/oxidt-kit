@@ -45,4 +45,5 @@ url = "2.5"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+ephyra = "0.0.1"
 tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
