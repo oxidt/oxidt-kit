@@ -3341,6 +3341,7 @@ version = "0.1.0"
 dependencies = [
  "ephyra",
  "oxidt-crypto",
+ "oxidt-wag",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -3442,6 +3443,18 @@ dependencies = [
  "sha2 0.10.9",
  "tracing",
  "web-sys",
+]
+
+[[package]]
+name = "oxidt-wag"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

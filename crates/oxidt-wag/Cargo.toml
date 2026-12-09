@@ -1,0 +1,25 @@
+[package]
+name = "oxidt-wag"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Workload Authorization Grants (draft-carleton-workload-authz-grant-02): mint the short-lived agent JWT as an issuer, verify it as an authorization server — no HTTP, no storage"
+
+[features]
+# An in-process replay guard for tests and single-process development.
+memory = []
+
+[dependencies]
+# Key generation and the random jti. jsonwebtoken already signs with
+# aws-lc-rs, so this adds no second crypto stack, and it is what can make a
+# P-256 key and write it as PKCS#8.
+aws-lc-rs = "1.15"
+base64 = { workspace = true }
+# Same backend as oxidt-auth and oxidt-apns, so an app using several builds
+# it once.
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
