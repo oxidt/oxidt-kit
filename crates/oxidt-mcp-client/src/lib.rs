@@ -14,6 +14,8 @@
 //!
 //! - `oauth` (feature `oauth`) signs in to a server that wants OAuth, keeps
 //!   the resulting token fresh, and revokes it at the provider.
+//! - `wag` (feature `wag`, experimental) gets a token with a Workload
+//!   Authorization Grant instead: discovery, then one form POST.
 //!
 //! No storage and no sessions: the app keeps the URL, the token and any
 //! OAuth grant encrypted, and passes them in.
@@ -36,6 +38,8 @@
 pub mod gate;
 #[cfg(feature = "oauth")]
 pub mod oauth;
+#[cfg(feature = "wag")]
+pub mod wag;
 
 use std::time::Duration;
 

@@ -90,6 +90,25 @@ guessed paths), one without PKCE `S256`, an answer from another issuer, and
 any endpoint that is not public https. `oauth::Error` is a fixed set of
 categories; provider response bodies never reach a message.
 
+## Workload Authorization Grants (feature `wag`, experimental)
+
+For an agent platform that holds a signed grant instead of a user's sign-in
+(draft-carleton-workload-authz-grant-02; implies `oauth`):
+
+- `wag::discover(url)` reads the MCP server's protected resource metadata,
+  takes its **first** authorization server and reads that server's metadata.
+  The issuer it states must equal the one named. It returns `resource`,
+  `issuer` (the grant's `aud`), `token_endpoint` and whether the WAG grant
+  profile is listed.
+- `wag::request_token(&server, &server.resource, assertion, scope)` posts the
+  grant (no client id, no secret) and returns the token, its expiry and
+  scope. No refresh token: when it expires, mint a new grant and call again.
+
+Discovery is done here, not by rmcp: rmcp's metadata type requires an
+`authorization_endpoint`, which a grant-only authorization server does not
+have. The same guarded HTTP as sign-in; `wag::Error` is a fixed set of
+categories. No token cache is included.
+
 ## More
 
 - **A key in its own header:** `Endpoint::with_header(url, "X-API-Key", key)`

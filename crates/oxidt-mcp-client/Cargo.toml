@@ -10,6 +10,9 @@ description = "Outbound MCP for hosted apps — connect to a user's remote MCP e
 [features]
 # Sign-in to a remote server that wants OAuth instead of a pasted token.
 oauth = ["rmcp/auth", "dep:http"]
+# A token for a Workload Authorization Grant (experimental, draft-02). Shares
+# the sign-in's guarded HTTP.
+wag = ["oauth"]
 
 [dependencies]
 http = { version = "1", optional = true }

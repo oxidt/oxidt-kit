@@ -40,11 +40,11 @@ use url::Url;
 use crate::CONNECT_TIMEOUT;
 
 /// Longest wait for discovery and registration, and for the code exchange.
-const FLOW_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const FLOW_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for a refresh.
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// An OAuth response larger than this is refused.
-const MAX_RESPONSE: usize = 1024 * 1024;
+pub(crate) const MAX_RESPONSE: usize = 1024 * 1024;
 
 /// Why sign-in did not work. The text is safe to show: it never contains
 /// what the provider sent.
@@ -517,7 +517,7 @@ fn basic_secret(grant: &Grant) -> Option<(String, String)> {
     (!post_only).then(|| (encoded(&grant.client_id), encoded(secret)))
 }
 
-fn usable(token: String) -> Result<SecretString, Error> {
+pub(crate) fn usable(token: String) -> Result<SecretString, Error> {
     if token.is_empty() || token.len() > 16_384 || token.contains(['\r', '\n']) {
         return Err(Error::Token);
     }
@@ -525,7 +525,7 @@ fn usable(token: String) -> Result<SecretString, Error> {
 }
 
 /// OAuth endpoints may carry a query; the MCP resource URL may not.
-fn endpoint(input: &str) -> Result<Url, OAuthHttpClientError> {
+pub(crate) fn endpoint(input: &str) -> Result<Url, OAuthHttpClientError> {
     if input.len() > 8192 {
         return Err("OAuth URL is too long".into());
     }
@@ -536,7 +536,7 @@ fn endpoint(input: &str) -> Result<Url, OAuthHttpClientError> {
     Ok(url)
 }
 
-async fn pinned(url: &Url) -> Result<reqwest::Client, OAuthHttpClientError> {
+pub(crate) async fn pinned(url: &Url) -> Result<reqwest::Client, OAuthHttpClientError> {
     let pinned = tokio::time::timeout(CONNECT_TIMEOUT, oxidt_egress::guard_host_async(url))
         .await
         .map_err(|_| "address lookup timed out")?
