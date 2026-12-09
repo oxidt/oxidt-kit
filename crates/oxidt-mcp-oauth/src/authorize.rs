@@ -5,7 +5,9 @@
 //! success stashes the [`Validated`] request wherever it keeps pending
 //! consents — so the consent form never carries security-critical values.
 //! After the user decides, it mints and stores a code and sends the browser to
-//! [`redirect_url`] with `code` (or `error=access_denied`) and `state`.
+//! [`redirect_url`] with `code` (or `error=access_denied`) and `state` — plus
+//! `iss` on both when the metadata advertises
+//! [`iss_parameter`](crate::metadata::ServerMetadata::iss_parameter).
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -98,6 +100,9 @@ pub fn validate(
         return Err(AuthorizeError::InvalidRedirectUri);
     }
     let fail = |e| Err(AuthorizeError::Redirect(e));
+    if req.response_type.is_empty() {
+        return fail(OAuthError::invalid_request("response_type is required"));
+    }
     if req.response_type != "code" {
         return fail(OAuthError::unsupported_response_type(
             "only response_type=code is supported",
@@ -137,7 +142,8 @@ pub fn validate(
 }
 
 /// `redirect_uri` with `params` appended to its query — the authorization
-/// response (`code`, `state`, `iss`) or an error (`error`, `state`).
+/// response (`code`, `state`) or an error (`error`, `state`). When the
+/// metadata advertises `iss`, include it in both (RFC 9207 §2).
 pub fn redirect_url(redirect_uri: &str, params: &[(&str, &str)]) -> Result<Url, url::ParseError> {
     let mut url = Url::parse(redirect_uri)?;
     url.query_pairs_mut().extend_pairs(params.iter().copied());
@@ -233,6 +239,10 @@ mod tests {
         let mut p = valid();
         p.response_type = "token".into();
         assert_eq!(check(&p).unwrap_err().error(), "unsupported_response_type");
+
+        let mut p = valid();
+        p.response_type = String::new();
+        assert_eq!(check(&p).unwrap_err().error(), "invalid_request");
 
         let mut p = valid();
         p.code_challenge_method = "plain".into();

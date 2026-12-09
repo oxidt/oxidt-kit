@@ -23,7 +23,8 @@ pub struct ServerMetadata {
     /// Advertise an RFC 7009 `revocation_endpoint` at [`Paths::revoke`].
     pub revocation: bool,
     /// The authorization response carries `iss` (RFC 9207). Set it only when
-    /// the app actually appends `iss` to its redirects.
+    /// the app appends `iss` to every redirect, errors such as
+    /// `access_denied` included.
     pub iss_parameter: bool,
     pub paths: Paths,
 }
@@ -63,6 +64,7 @@ pub fn authorization_server(base: &str, opts: &ServerMetadata) -> Value {
         "token_endpoint": format!("{base}{}", opts.paths.token),
         "registration_endpoint": format!("{base}{}", opts.paths.register),
         "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
         "grant_types_supported": grants,
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
@@ -124,7 +126,7 @@ mod tests {
                 "token_endpoint": format!("{base}/oauth/token"),
                 "registration_endpoint": format!("{base}/oauth/register"),
                 "revocation_endpoint": format!("{base}/oauth/revoke"),
-                "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
+                "response_types_supported": ["code"], "response_modes_supported": ["query"], "grant_types_supported": ["authorization_code", "refresh_token"],
                 "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"],
                 "revocation_endpoint_auth_methods_supported": ["none"],
                 "authorization_response_iss_parameter_supported": true,
@@ -157,6 +159,7 @@ mod tests {
                 "token_endpoint": format!("{base}/oauth/token"),
                 "registration_endpoint": format!("{base}/oauth/register"),
                 "response_types_supported": ["code"],
+                "response_modes_supported": ["query"],
                 "grant_types_supported": ["authorization_code"],
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"],

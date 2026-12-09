@@ -1,6 +1,7 @@
 //! Properties of the OAuth boundary: an authorization code only ever goes to
 //! a callback on the allowlist, comes back to it with its parameters intact,
-//! a real client's PKCE challenge is never refused, and scopes are granted
+//! a real client's PKCE challenge is never refused and only its verifier
+//! redeems the code, and scopes are granted
 //! exactly as asked. With `wag`, a grant's access token is for one of the
 //! server's resources and never for more scope than the grant and the
 //! server allow.
@@ -9,6 +10,7 @@ use ephyra::prelude::*;
 use ephyra::{Config, check};
 use oxidt_crypto::pkce_s256_challenge;
 use oxidt_mcp_oauth::authorize::{self, redirect_url};
+use oxidt_mcp_oauth::token::{AuthorizationCodeGrant, StoredCode, verify_code_exchange};
 use oxidt_mcp_oauth::{Allowlist, LoopbackHttp, Scopes, Url};
 
 const CLAUDE_AI: &str = "https://claude.ai/api/mcp/auth_callback";
@@ -155,32 +157,71 @@ fn the_state_comes_back_as_sent() {
     .assert_passed();
 }
 
-/// A client's S256 challenge of any verifier is never refused.
+/// An RFC 7636 verifier: 43 to 128 unreserved characters.
+fn verifier(g: &mut Source) -> String {
+    const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+    (0..g.int(43usize..=128))
+        .map(|_| *g.pick(UNRESERVED) as char)
+        .collect()
+}
+
+/// A client's S256 challenge of any valid verifier is never refused at
+/// authorize, and that verifier — and only it — redeems the code.
 #[test]
 fn a_real_challenge_is_never_refused() {
-    let cases = |g: &mut Source| state(g);
-    check(&config("challenge"), cases, |verifier: String| {
-        let request = authorize::Request {
-            response_type: "code".into(),
-            client_id: "c".into(),
-            redirect_uri: CLAUDE_AI.into(),
-            code_challenge: pkce_s256_challenge(&verifier),
-            code_challenge_method: "S256".into(),
-            ..Default::default()
-        };
-        let scopes = Scopes {
-            required: vec!["mcp".into()],
-            optional: vec![],
-        };
-        let validated = authorize::validate(
-            &request,
-            &[CLAUDE_AI.into()],
-            &Allowlist::claude(),
-            &scopes,
-            None,
-        );
-        assert!(validated.is_ok(), "{validated:?}");
-    })
+    let cases = |g: &mut Source| (verifier(g), g.int(0usize..=127));
+    check(
+        &config("challenge"),
+        cases,
+        |(verifier, at): (String, usize)| {
+            let request = authorize::Request {
+                response_type: "code".into(),
+                client_id: "c".into(),
+                redirect_uri: CLAUDE_AI.into(),
+                code_challenge: pkce_s256_challenge(&verifier),
+                code_challenge_method: "S256".into(),
+                ..Default::default()
+            };
+            let scopes = Scopes {
+                required: vec!["mcp".into()],
+                optional: vec![],
+            };
+            let validated = authorize::validate(
+                &request,
+                &[CLAUDE_AI.into()],
+                &Allowlist::claude(),
+                &scopes,
+                None,
+            );
+            let validated = validated.unwrap_or_else(|e| panic!("{e:?}"));
+
+            let stored = StoredCode {
+                client_id: validated.client_id,
+                redirect_uri: validated.redirect_uri,
+                code_challenge: validated.code_challenge,
+                resource: validated.resource,
+                expires_at: 1,
+            };
+            let exchange = |code_verifier: String| {
+                let grant = AuthorizationCodeGrant {
+                    code: "code".into(),
+                    redirect_uri: CLAUDE_AI.into(),
+                    client_id: "c".into(),
+                    code_verifier,
+                    resource: None,
+                };
+                verify_code_exchange(&grant, &stored, 0)
+            };
+            assert_eq!(exchange(verifier.clone()), Ok(()));
+
+            // Any one character changed: the code is refused.
+            let mut other = verifier.into_bytes();
+            let i = at % other.len();
+            other[i] = if other[i] == b'A' { b'B' } else { b'A' };
+            let other = String::from_utf8(other).unwrap();
+            assert_eq!(exchange(other).unwrap_err().error, "invalid_grant");
+        },
+    )
     .assert_passed();
 }
 

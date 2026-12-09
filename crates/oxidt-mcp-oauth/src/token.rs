@@ -101,11 +101,12 @@ pub enum Grant {
 
 /// Parse a token request. `authorization_code` needs `code`, `code_verifier`,
 /// `client_id` and `redirect_uri`; `refresh_token` needs `refresh_token` and
-/// `client_id` — else `invalid_request`. Any other grant type is
-/// `unsupported_grant_type`.
+/// `client_id` — else `invalid_request`, as is a missing `grant_type`. Any
+/// other grant type is `unsupported_grant_type`.
 pub fn parse(req: Request) -> Result<Grant, OAuthError> {
     let missing = |field: &str| OAuthError::invalid_request(format!("{field} is required"));
     match req.grant_type.as_str() {
+        "" => Err(missing("grant_type")),
         "authorization_code" => {
             for (name, value) in [
                 ("code", &req.code),
@@ -351,7 +352,12 @@ mod tests {
         let mut no_token = refresh;
         no_token.refresh_token.clear();
         assert_eq!(parse(no_token).unwrap_err().error, "invalid_request");
-        for grant_type in ["", "client_credentials", "password"] {
+        let no_grant = Request {
+            grant_type: String::new(),
+            ..code_request()
+        };
+        assert_eq!(parse(no_grant).unwrap_err().error, "invalid_request");
+        for grant_type in ["client_credentials", "password"] {
             let req = Request {
                 grant_type: grant_type.into(),
                 ..code_request()
