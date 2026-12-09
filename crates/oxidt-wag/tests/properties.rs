@@ -150,7 +150,8 @@ fn json_value(g: &mut Source, depth: u8) -> Value {
 }
 
 /// Valid mint input: an https issuer without query or fragment, non-empty
-/// `sub` and `aud`, a ttl of 1 to 45 seconds; the rest anything.
+/// `sub` and `aud`, a ttl of 1 to 45 seconds, `now` from 1970 to 2100
+/// (`mint` and `verify` add to it unchecked); the rest anything.
 fn valid_params(g: &mut Source) -> MintParams {
     let host = *g.pick(&[
         "platform.example.com",
@@ -472,7 +473,7 @@ fn model(g: &mut Source) -> Model {
         _ => 900,
     };
     let extreme = |g: &mut Source| *g.pick(&[i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]);
-    let iat = match g.int(0u8..=39) {
+    let mut iat = match g.int(0u8..=39) {
         0 => extreme(g),
         1 | 2 => NOW + leeway,
         3 | 4 => NOW + leeway + 1,
@@ -482,8 +483,14 @@ fn model(g: &mut Source) -> Model {
     };
     let exp = match g.int(0u8..=39) {
         0 => extreme(g),
-        1 | 2 => NOW - leeway + g.int(-1..=1),
-        3 | 4 => iat.saturating_add(max_lifetime),
+        // On the expiry boundary, with a lifetime that passes, so the
+        // boundary alone decides.
+        1..=3 => {
+            let exp = NOW - leeway + g.int(-1..=1);
+            iat = exp - g.int(1..=max_lifetime.min(45));
+            exp
+        }
+        4 => iat.saturating_add(max_lifetime),
         5 | 6 => iat.saturating_add(max_lifetime + 1),
         7 => iat.saturating_add(g.int(-1..=0)),
         8 => iat.saturating_add(g.int(-100..=1000)),
