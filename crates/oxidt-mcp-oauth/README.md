@@ -99,8 +99,10 @@ registration and no refresh token. Draft-02 via
   it the document is unchanged.
 - At the token endpoint, when `grant_type` is
   `urn:ietf:params:oauth:grant-type:jwt-bearer`, `wag::exchange` checks the
-  request and the grant and returns the agent (`iss` + `sub`, `tenant`, the
-  issuer's claims), the resource and the scope to issue a token for.
+  request and the grant and returns the agent (`iss` + `sub`, plus `tenant`
+  when the issuer is shared, and the issuer's claims), the resource and the
+  scope to issue a token for. The `jti` is recorded only once the whole
+  request is accepted, so a refused scope can be retried with the same grant.
   It is `async` (the replay store is the app's and may be remote), so this
   part is not pure: `now` is still passed in.
 - `resource` must be one of the app's MCP resource URIs (`invalid_target`); a
@@ -109,7 +111,10 @@ registration and no refresh token. Draft-02 via
   required scopes; the parameter may not go beyond the claim; then
   `Scopes::validate_scope` (`invalid_scope`).
 - `Refused::Grant(UnknownKey { registration })` means refetch that issuer's
-  JWKS and try once more; every other refusal goes out as its `OAuthError`.
+  JWKS and try once more — at most every few seconds per issuer, since anyone
+  can cause it; every other refusal goes out as its `OAuthError`.
+- An empty `resource` or `scope` counts as absent (RFC 6749 §3.1), here and at
+  the authorize and token endpoints.
 
 ## RFCs
 

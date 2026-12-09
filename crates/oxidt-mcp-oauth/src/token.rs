@@ -102,9 +102,12 @@ pub enum Grant {
 /// Parse a token request. `authorization_code` needs `code`, `code_verifier`,
 /// `client_id` and `redirect_uri`; `refresh_token` needs `refresh_token` and
 /// `client_id` — else `invalid_request`, as is a missing `grant_type`. Any
-/// other grant type is `unsupported_grant_type`.
+/// other grant type is `unsupported_grant_type`. An empty `resource` or
+/// `scope` counts as absent (RFC 6749 §3.1).
 pub fn parse(req: Request) -> Result<Grant, OAuthError> {
     let missing = |field: &str| OAuthError::invalid_request(format!("{field} is required"));
+    let resource = req.resource.filter(|r| !r.is_empty());
+    let scope = req.scope.filter(|s| !s.is_empty());
     match req.grant_type.as_str() {
         "" => Err(missing("grant_type")),
         "authorization_code" => {
@@ -123,7 +126,7 @@ pub fn parse(req: Request) -> Result<Grant, OAuthError> {
                 redirect_uri: req.redirect_uri,
                 client_id: req.client_id,
                 code_verifier: req.code_verifier,
-                resource: req.resource,
+                resource,
             }))
         }
         "refresh_token" => {
@@ -136,8 +139,8 @@ pub fn parse(req: Request) -> Result<Grant, OAuthError> {
             Ok(Grant::RefreshToken(RefreshTokenGrant {
                 refresh_token: req.refresh_token,
                 client_id: req.client_id,
-                scope: req.scope,
-                resource: req.resource,
+                scope,
+                resource,
             }))
         }
         _ => Err(OAuthError::unsupported_grant_type(
@@ -319,6 +322,28 @@ mod tests {
         let mut s = stored();
         s.resource = None;
         assert_eq!(verify_code_exchange(&g, &s, NOW), Ok(()));
+    }
+
+    #[test]
+    fn empty_resource_and_scope_count_as_absent() {
+        let mut req = code_request();
+        req.resource = Some(String::new());
+        let g = grant(req);
+        assert_eq!(g.resource, None);
+        assert_eq!(verify_code_exchange(&g, &stored(), NOW), Ok(()));
+
+        let refresh = Request {
+            grant_type: "refresh_token".into(),
+            client_id: "client".into(),
+            refresh_token: "r".into(),
+            scope: Some(String::new()),
+            resource: Some(String::new()),
+            ..Default::default()
+        };
+        match parse(refresh).unwrap() {
+            Grant::RefreshToken(g) => assert_eq!((g.scope, g.resource), (None, None)),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

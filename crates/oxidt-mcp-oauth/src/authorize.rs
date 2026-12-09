@@ -119,12 +119,15 @@ pub fn validate(
     if req.state.as_ref().is_some_and(|s| s.len() > MAX_STATE) {
         return fail(OAuthError::invalid_request("state is too long"));
     }
-    if let (Some(expected), Some(requested)) = (resource, &req.resource)
+    // A parameter sent without a value is omitted (RFC 6749 §3.1).
+    let asked_resource = req.resource.as_deref().filter(|r| !r.is_empty());
+    let asked_scope = req.scope.as_deref().filter(|s| !s.is_empty());
+    if let (Some(expected), Some(requested)) = (resource, asked_resource)
         && requested != expected
     {
         return fail(OAuthError::invalid_target("unknown resource"));
     }
-    let scope = match &req.scope {
+    let scope = match asked_scope {
         None => scopes.default_scope(),
         Some(s) => match scopes.validate_scope(s) {
             Ok(granted) => granted.join(" "),
@@ -210,6 +213,12 @@ mod tests {
         assert_eq!(v.scope, "tasks:write");
         assert_eq!(v.resource.as_deref(), Some(RESOURCE));
         assert_eq!(v.state.as_deref(), Some("state & encoded=✓"));
+
+        // Sent empty: as if omitted.
+        let mut req = valid();
+        req.resource = Some(String::new());
+        req.scope = Some(String::new());
+        assert_eq!(check(&req).unwrap().scope, "tasks:write");
 
         let mut req = valid();
         req.resource = Some(RESOURCE.into());
