@@ -48,8 +48,8 @@ pub fn advertise(doc: &mut Value) {
 }
 
 /// The token request form for this grant. Missing values deserialize as
-/// empty.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// empty. `Debug` leaves out the assertion: it is a bearer credential.
+#[derive(Clone, Default, Deserialize)]
 pub struct Request {
     #[serde(default)]
     pub grant_type: String,
@@ -59,6 +59,17 @@ pub struct Request {
     pub resource: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("grant_type", &self.grant_type)
+            .field("assertion", &"[redacted]")
+            .field("resource", &self.resource)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// An accepted grant: what the app issues its access token for.
@@ -325,6 +336,13 @@ mod tests {
         );
         let empty = request(String::new(), Some(MCP), None);
         assert_eq!(s.run(&empty, &[MCP]).unwrap_err().error, "invalid_request");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_assertion() {
+        let printed = format!("{:?}", request("a.b.c".into(), Some(MCP), Some("mcp")));
+        assert!(!printed.contains("a.b.c"), "{printed}");
+        assert!(printed.contains(MCP) && printed.contains("[redacted]"));
     }
 
     #[test]

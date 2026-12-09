@@ -11,8 +11,9 @@ use serde::Deserialize;
 
 use crate::OAuthError;
 
-/// The token request form. Missing values deserialize as empty.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// The token request form. Missing values deserialize as empty. `Debug`
+/// leaves out the code, verifier and refresh token.
+#[derive(Clone, Default, Deserialize)]
 pub struct Request {
     #[serde(default)]
     pub grant_type: String,
@@ -32,7 +33,7 @@ pub struct Request {
     pub scope: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthorizationCodeGrant {
     pub code: String,
     pub redirect_uri: String,
@@ -41,13 +42,53 @@ pub struct AuthorizationCodeGrant {
     pub resource: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RefreshTokenGrant {
     pub refresh_token: String,
     pub client_id: String,
     /// When present, must equal the grant's scope (no narrowing or widening).
     pub scope: Option<String>,
     pub resource: Option<String>,
+}
+
+const REDACTED: &str = "[redacted]";
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("grant_type", &self.grant_type)
+            .field("code", &REDACTED)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("code_verifier", &REDACTED)
+            .field("refresh_token", &REDACTED)
+            .field("resource", &self.resource)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AuthorizationCodeGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationCodeGrant")
+            .field("code", &REDACTED)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("code_verifier", &REDACTED)
+            .field("resource", &self.resource)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RefreshTokenGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshTokenGrant")
+            .field("refresh_token", &REDACTED)
+            .field("client_id", &self.client_id)
+            .field("scope", &self.scope)
+            .field("resource", &self.resource)
+            .finish()
+    }
 }
 
 /// A parsed token request. A server without refresh tokens answers
@@ -194,6 +235,30 @@ mod tests {
         match parse(req).unwrap() {
             Grant::AuthorizationCode(g) => g,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_leaves_out_codes_and_tokens() {
+        let refresh = Request {
+            grant_type: "refresh_token".into(),
+            client_id: "client".into(),
+            refresh_token: "rt-secret".into(),
+            ..Default::default()
+        };
+        let Grant::RefreshToken(rotated) = parse(refresh.clone()).unwrap() else {
+            panic!("not a refresh");
+        };
+        for printed in [
+            format!("{:?}", code_request()),
+            format!("{:?}", grant(code_request())),
+            format!("{refresh:?}"),
+            format!("{rotated:?}"),
+        ] {
+            for secret in ["\"code\"", VERIFIER, "rt-secret"] {
+                assert!(!printed.contains(secret), "{printed}");
+            }
+            assert!(printed.contains("client"), "{printed}");
         }
     }
 
