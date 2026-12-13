@@ -3434,6 +3434,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidt-telemetry"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "http",
+ "reqwest 0.13.4",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "oxidt-umami"
 version = "0.1.0"
 dependencies = [

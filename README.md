@@ -19,6 +19,7 @@ are tagged `oxidt-*-v*`.
 | [`oxidt-auth`](crates/oxidt-auth) | FerrisKey OIDC, custom login UI (passkey / password / email-OTP), sessions, CSRF, rate limiting, and an optional self-owned WebAuthn Relying Party |
 | [`oxidt-umami`](crates/oxidt-umami) | self-hosted Umami analytics — same-origin tracker proxy (ad-blocker bypass, forwards `X-Forwarded-For` so countries survive), client event bridge with numeric revenue props, session identify, script mount |
 | [`oxidt-s3`](crates/oxidt-s3) | S3-compatible object storage with its own SigV4 signer over the kit's reqwest stack — put/get/head/list/copy/delete, presigned GET/PUT, retry, errors by cause; no SDK |
+| [`oxidt-telemetry`](crates/oxidt-telemetry) | W3C trace context for queued work and opt-in OTLP/HTTP JSON span export |
 | [`oxidt-monitor`](crates/oxidt-monitor) | the surface the central project board polls — `GET /health` liveness and bearer-guarded `GET /api/admin/metrics` KPIs, over an app-supplied source trait |
 | [`oxidt-billing`](crates/oxidt-billing) | provider-neutral subscription state, a small plan catalog and access/seat rules — Serde only, usable on the server and in WASM |
 | [`oxidt-stripe`](crates/oxidt-stripe) | Stripe Checkout, Billing Portal and signed-webhook client — provider HTTP and response types, no SQL or sessions |
