@@ -24,6 +24,12 @@ pub use types::UserDataRefreshTrigger;
 pub mod traits;
 
 #[cfg(feature = "axum")]
+mod otp_guard;
+
+#[cfg(feature = "axum")]
+pub use otp_guard::OtpGuard;
+
+#[cfg(feature = "axum")]
 pub mod state;
 
 #[cfg(feature = "axum")]

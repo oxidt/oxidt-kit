@@ -699,7 +699,7 @@ pub async fn verify_otp_handler(
         ));
     }
 
-    match verify_otp_guarded(&session, &code).await? {
+    match verify_otp_guarded(&auth_state.otp, &session, &code).await? {
         // `email` is the address the code was mailed to, not `login.email` —
         // the latter is rewritten by every /session/start and proves nothing.
         Ok(email) => {
@@ -1077,10 +1077,8 @@ pub async fn accept_tos_handler(
         .await?
         .unwrap_or_else(|| "/dashboard".to_string());
 
-    info!(
-        "TOS v{} accepted by user {}, redirecting to {}",
-        tos_version, user_data.id, redirect_url
-    );
+    // Without the target: it can be an invitation link, whose path is a secret.
+    info!("TOS v{} accepted by user {}", tos_version, user_data.id);
 
     Ok(Json(VerifyResponse {
         success: true,

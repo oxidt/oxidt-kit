@@ -134,17 +134,26 @@ fn parse_ip(raw: &str) -> Option<IpAddr> {
     None
 }
 
+/// The address a quota belongs to. One IPv6 client usually holds a whole /64,
+/// so counting single addresses would hand it 2^64 quotas.
+fn client_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
 fn rate_limit_key(
     headers: &axum::http::HeaderMap,
     peer_addr: Option<SocketAddr>,
     trust_proxy_headers: bool,
 ) -> String {
     if trust_proxy_headers && let Some(ip) = forwarded_client_ip(headers) {
-        return format!("forwarded:{ip}");
+        return format!("forwarded:{}", client_network(ip));
     }
 
     if let Some(addr) = peer_addr {
-        return format!("peer:{}", addr.ip());
+        return format!("peer:{}", client_network(addr.ip()));
     }
 
     "peer:unknown".to_string()
@@ -230,6 +239,17 @@ mod tests {
             rate_limit_key(&headers, Some(peer), true),
             "forwarded:198.51.100.1"
         );
+    }
+
+    #[test]
+    fn an_ipv6_client_is_counted_by_its_network() {
+        let key = |ip: &str| {
+            let peer = SocketAddr::new(ip.parse().unwrap(), 443);
+            rate_limit_key(&HeaderMap::new(), Some(peer), false)
+        };
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:203.0.113.7"), "peer:203.0.113.7");
     }
 
     #[test]

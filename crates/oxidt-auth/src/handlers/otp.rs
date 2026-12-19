@@ -5,15 +5,19 @@
 //! verified address differs. Keeping the code here means the attempt cap, the
 //! recipient binding and the session lock are fixed once.
 
-use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
 use crate::error::{AuthError, AuthResult};
+use crate::otp_guard::OtpGuard;
 use crate::state::AuthState;
 
 // ── Session keys ─────────────────────────────────────────────────────
 
-pub(super) const CUSTOM_OTP_CODE_KEY: &str = "custom_otp.code";
+/// Holds the code's keyed hash ([`crate::OtpGuard`]), never the code itself.
+pub(super) const CUSTOM_OTP_CODE_KEY: &str = "custom_otp.digest";
+/// Where versions before 0.23 kept the code. A replica that still runs one
+/// would take whatever stands here as the code, so it is emptied, not reused.
+const LEGACY_OTP_CODE_KEY: &str = "custom_otp.code";
 /// The address the code was actually mailed to. An OTP proves ownership of this
 /// address and of nothing else, so verification resolves the user from *this*
 /// key — never from `login.email`, which any later /session/start overwrites.
@@ -177,6 +181,14 @@ pub(super) async fn generate_and_send_otp(
         ));
     };
 
+    // Every new code comes with fresh guesses and a message in someone's inbox.
+    if !auth_state.otp.may_send(email) {
+        warn!(to = %email, "Too many codes requested for this address");
+        return Err(AuthError::Unauthorized(
+            "Too many codes were requested for this address. Please try again later.".to_string(),
+        ));
+    }
+
     let fixed = fixed_otp(email);
     let code = match &fixed {
         Some(code) => code.clone(),
@@ -185,7 +197,13 @@ pub(super) async fn generate_and_send_otp(
     };
 
     let expires_at = chrono::Utc::now().timestamp() + 600;
-    session.insert(CUSTOM_OTP_CODE_KEY, &code).await?;
+    session.remove::<String>(LEGACY_OTP_CODE_KEY).await?;
+    session
+        .insert(
+            CUSTOM_OTP_CODE_KEY,
+            auth_state.otp.digest(email, expires_at, &code),
+        )
+        .await?;
     session.insert(CUSTOM_OTP_EMAIL_KEY, email).await?;
     session
         .insert(CUSTOM_OTP_EXPIRES_AT_KEY, expires_at)
@@ -230,6 +248,7 @@ pub(super) async fn generate_and_send_otp(
 /// address's OTP be verified against another address's account.
 pub(super) async fn clear_otp_state(session: &tower_sessions::Session) {
     let _ = session.remove::<String>(CUSTOM_OTP_CODE_KEY).await;
+    let _ = session.remove::<String>(LEGACY_OTP_CODE_KEY).await;
     let _ = session.remove::<String>(CUSTOM_OTP_EMAIL_KEY).await;
     let _ = session.remove::<i64>(CUSTOM_OTP_EXPIRES_AT_KEY).await;
     let _ = session.remove::<String>(CUSTOM_OTP_PURPOSE_KEY).await;
@@ -240,6 +259,7 @@ pub(super) async fn clear_otp_state(session: &tower_sessions::Session) {
 /// code was mailed to. Callers must resolve the user from the returned email —
 /// it is the only address this OTP proves anything about.
 async fn verify_otp_from_session(
+    guard: &OtpGuard,
     session: &tower_sessions::Session,
     submitted_code: &str,
 ) -> std::result::Result<String, String> {
@@ -279,17 +299,21 @@ async fn verify_otp_from_session(
         );
     }
 
-    if submitted_code
-        .as_bytes()
-        .ct_eq(stored_code.as_bytes())
-        .unwrap_u8()
-        != 1
-    {
+    // Before the comparison, so a locked address does not confirm a right code.
+    if !guard.may_guess(&bound_email) {
+        warn!(to = %bound_email, "Too many wrong codes for this address");
+        return Err(
+            "Too many failed attempts for this address. Please try again later.".to_string(),
+        );
+    }
+
+    if !guard.matches(&stored_code, &bound_email, expires_at, submitted_code) {
         let _ = session.insert(CUSTOM_OTP_ATTEMPTS_KEY, attempts + 1).await;
         return Err("Invalid verification code. Please try again.".to_string());
     }
 
     clear_otp_state(session).await;
+    guard.succeeded(&bound_email);
 
     Ok(bound_email)
 }
@@ -297,11 +321,12 @@ async fn verify_otp_from_session(
 /// [`verify_otp_from_session`] under the session lock, with the attempt
 /// counter persisted before the lock is released. See [`SESSION_LOCKS`].
 pub(super) async fn verify_otp_guarded(
+    guard: &OtpGuard,
     session: &tower_sessions::Session,
     submitted_code: &str,
 ) -> AuthResult<std::result::Result<String, String>> {
     let _guard = lock_session(session).await;
-    let outcome = verify_otp_from_session(session, submitted_code).await;
+    let outcome = verify_otp_from_session(guard, session, submitted_code).await;
     persist_now(session).await?;
     Ok(outcome)
 }
@@ -333,6 +358,7 @@ mod tests {
         CUSTOM_OTP_ATTEMPTS_KEY, CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_EMAIL_KEY,
         CUSTOM_OTP_EXPIRES_AT_KEY, MAX_OTP_ATTEMPTS, verify_otp_guarded,
     };
+    use crate::OtpGuard;
     use std::sync::Arc;
     use tower_sessions::session::{Id, Record};
     use tower_sessions::{MemoryStore, Session, SessionStore, session_store};
@@ -362,16 +388,16 @@ mod tests {
         let store = Arc::new(SlowStore::default());
 
         let seed = Session::new(None, store.clone(), None);
-        seed.insert(CUSTOM_OTP_CODE_KEY, "123456").await.unwrap();
+        let guard = OtpGuard::per_process();
+        let expires_at = chrono::Utc::now().timestamp() + 600;
+        let stored = guard.digest("a@example.com", expires_at, "123456");
+        seed.insert(CUSTOM_OTP_CODE_KEY, stored).await.unwrap();
         seed.insert(CUSTOM_OTP_EMAIL_KEY, "a@example.com")
             .await
             .unwrap();
-        seed.insert(
-            CUSTOM_OTP_EXPIRES_AT_KEY,
-            chrono::Utc::now().timestamp() + 600,
-        )
-        .await
-        .unwrap();
+        seed.insert(CUSTOM_OTP_EXPIRES_AT_KEY, expires_at)
+            .await
+            .unwrap();
         seed.insert(CUSTOM_OTP_ATTEMPTS_KEY, 0u32).await.unwrap();
         seed.save().await.unwrap();
         let id = seed.id().unwrap();
@@ -381,7 +407,12 @@ mod tests {
         let tasks: Vec<_> = (0..20)
             .map(|_| {
                 let session = Session::new(Some(id), store.clone(), None);
-                tokio::spawn(async move { verify_otp_guarded(&session, "000000").await.unwrap() })
+                let guard = guard.clone();
+                tokio::spawn(async move {
+                    verify_otp_guarded(&guard, &session, "000000")
+                        .await
+                        .unwrap()
+                })
             })
             .collect();
 

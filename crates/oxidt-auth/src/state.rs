@@ -24,6 +24,10 @@ pub struct AuthState {
     /// in-process limiter, which under-counts across replicas — see
     /// [`AuthRateLimitStore`].
     pub rate_limit_store: Option<Arc<dyn AuthRateLimitStore>>,
+    /// Keys the stored form of emailed login codes and caps them per address.
+    /// [`crate::OtpGuard::per_process`] suits one replica; several need one
+    /// shared key ([`crate::OtpGuard::new`]).
+    pub otp: crate::OtpGuard,
     /// WebAuthn credentials, when this app is its own Relying Party.
     ///
     /// Required rather than optional: the field only exists under the
@@ -45,7 +49,8 @@ impl AuthState {
     /// cache is lazy — nothing is fetched until a token is validated, which the
     /// local flow never does — so an inert one keeps the type honest for the
     /// FerrisKey path without costing the local one anything. Set
-    /// `rate_limit_store` afterwards if the app has a shared one.
+    /// `rate_limit_store` afterwards if the app has a shared one, and `otp` if
+    /// it runs more than one replica.
     pub fn local(
         user_store: Arc<dyn AuthUserStore>,
         email_sender: Arc<dyn AuthEmailSender>,
@@ -56,6 +61,7 @@ impl AuthState {
             email_sender: Some(email_sender),
             jwks_cache: Arc::new(JwksCache::new("", "", "", "")),
             rate_limit_store: None,
+            otp: crate::OtpGuard::per_process(),
             passkey_store,
         }
     }
@@ -76,6 +82,7 @@ impl AuthState {
             email_sender: None,
             jwks_cache: Arc::new(JwksCache::new("", "", "", "")),
             rate_limit_store: None,
+            otp: crate::OtpGuard::per_process(),
             passkey_store,
         }
     }

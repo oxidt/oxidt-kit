@@ -519,6 +519,7 @@ pub(super) mod tests {
                 "client",
             )),
             rate_limit_store: None,
+            otp: crate::OtpGuard::per_process(),
             #[cfg(feature = "passkey-rp")]
             passkey_store: Arc::new(NoPasskeys),
         }

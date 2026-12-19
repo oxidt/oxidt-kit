@@ -61,6 +61,9 @@ let state = AuthState {
         &config.ferriskey_client_id,
     )),
     rate_limit_store: Some(Arc::new(MyRateLimitStore::new(db.clone()))),
+    // Emailed codes are stored as a hash under this key. One replica can use
+    // `OtpGuard::per_process()`; several need the same key, outside the database.
+    otp: OtpGuard::new(&otp_key),
 };
 
 let app = my_router

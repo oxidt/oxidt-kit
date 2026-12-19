@@ -67,53 +67,10 @@ const PASSKEY_USER_ID_KEY: &str = "passkey.user_id";
 const MAX_ACCOUNT_PASSWORD_FAILURES: u32 = 10;
 const ACCOUNT_LOCKOUT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Bound on tracked accounts. Entries only exist for addresses with recent
-/// failures; past this, expired ones are swept and, if it is still full, new
-/// addresses go untracked (fail open) rather than evicting a locked one.
-const MAX_TRACKED_ACCOUNTS: usize = 100_000;
-
-/// `pw:<email>` → (failures, window start). In-process, not
-/// [`crate::AuthRateLimitStore`]: that store only offers check-and-increment
-/// against a host-defined request quota, with no way to read the count before
-/// the attempt or clear it on success. N replicas therefore allow N× the cap.
-static PASSWORD_FAILURES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Count an attempt against `key` before it is made, so parallel requests
-/// each take a slot. `false` when the account is locked out.
-fn reserve_password_attempt(key: &str) -> bool {
-    let mut failures = PASSWORD_FAILURES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if failures.len() >= MAX_TRACKED_ACCOUNTS {
-        failures.retain(|_, (_, since)| since.elapsed() < ACCOUNT_LOCKOUT_WINDOW);
-    }
-    if failures.len() >= MAX_TRACKED_ACCOUNTS && !failures.contains_key(key) {
-        return true;
-    }
-    let (count, since) = failures
-        .entry(key.to_string())
-        .or_insert((0, std::time::Instant::now()));
-    if since.elapsed() >= ACCOUNT_LOCKOUT_WINDOW {
-        *count = 0;
-        *since = std::time::Instant::now();
-    }
-    if *count >= MAX_ACCOUNT_PASSWORD_FAILURES {
-        return false;
-    }
-    *count += 1;
-    true
-}
-
-/// A correct password ends the run of failures, including the slot this
-/// attempt reserved.
-fn clear_password_failures(key: &str) {
-    PASSWORD_FAILURES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(key);
-}
+static PASSWORD_FAILURES: std::sync::LazyLock<crate::otp_guard::AccountLimiter> =
+    std::sync::LazyLock::new(|| {
+        crate::otp_guard::AccountLimiter::new(MAX_ACCOUNT_PASSWORD_FAILURES, ACCOUNT_LOCKOUT_WINDOW)
+    });
 
 // ── Request / Response types ────────────────────────────────────────
 
@@ -814,7 +771,7 @@ pub async fn verify_otp_handler(
         ));
     }
 
-    match verify_otp_guarded(&session, &code).await? {
+    match verify_otp_guarded(&auth_state.otp, &session, &code).await? {
         // `email` is the address the code was mailed to, not `login.email` —
         // the latter is rewritten by every /session/start and proves nothing.
         // A verified code is proof of address ownership, which is the whole
@@ -891,8 +848,7 @@ pub async fn verify_password_handler(
     }
 
     // The same cap per account, so a fresh cookie does not buy fresh guesses.
-    let account_key = format!("pw:{email}");
-    if !reserve_password_attempt(&account_key) {
+    if !PASSWORD_FAILURES.reserve(&email) {
         warn!("Password attempts for '{email}' locked out");
         return Err(AuthError::Unauthorized(
             "Too many failed password attempts for this account. Please try again later."
@@ -930,7 +886,7 @@ pub async fn verify_password_handler(
     }
 
     session.remove::<u32>(PASSWORD_ATTEMPTS_KEY).await?;
-    clear_password_failures(&account_key);
+    PASSWORD_FAILURES.clear(&email);
 
     let result = finalize_login(&auth_state, &auth_config, &session, &user).await?;
     Ok(Json(VerifyResponse::logged_in(result)))
@@ -1846,21 +1802,20 @@ mod tests {
     }
 
     /// A code that would verify, as if one had been mailed to the account.
-    async fn plant_code(session: &Session) {
+    async fn plant_code(state: &AuthState, session: &Session) {
         use super::super::otp::{
             CUSTOM_OTP_ATTEMPTS_KEY, CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_EMAIL_KEY,
             CUSTOM_OTP_EXPIRES_AT_KEY,
         };
-        session.insert(CUSTOM_OTP_CODE_KEY, "123456").await.unwrap();
+        let expires_at = chrono::Utc::now().timestamp() + 600;
+        let stored = state.otp.digest("me@example.com", expires_at, "123456");
+        session.insert(CUSTOM_OTP_CODE_KEY, stored).await.unwrap();
         session
             .insert(CUSTOM_OTP_EMAIL_KEY, "me@example.com")
             .await
             .unwrap();
         session
-            .insert(
-                CUSTOM_OTP_EXPIRES_AT_KEY,
-                chrono::Utc::now().timestamp() + 600,
-            )
+            .insert(CUSTOM_OTP_EXPIRES_AT_KEY, expires_at)
             .await
             .unwrap();
         session.insert(CUSTOM_OTP_ATTEMPTS_KEY, 0u32).await.unwrap();
@@ -1880,6 +1835,58 @@ mod tests {
             }),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_fresh_session_buys_neither_guesses_nor_codes() {
+        use super::super::otp::CUSTOM_OTP_CODE_KEY;
+        use crate::otp_guard::{MAX_CODES_SENT, MAX_WRONG_CODES};
+        let store = Arc::new(OneUserStore {
+            user: Some(existing()),
+            ..Default::default()
+        });
+        let (state, sent) = state_with_email(store);
+        let config = AuthConfig::default();
+        let guess = async |session: Session, code: &str| {
+            verify_otp_handler(
+                Extension(state.clone()),
+                Extension(config.clone()),
+                session,
+                Json(VerifyOtpRequest {
+                    code: code.to_string(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0
+        };
+
+        let first = session();
+        assert!(start(&state, &config, &first).await.unwrap().otp_sent);
+        let stored: String = first.get(CUSTOM_OTP_CODE_KEY).await.unwrap().unwrap();
+        assert!(stored.len() > 40, "only a keyed hash is stored: {stored}");
+
+        // Every guess against its own code, as a client without cookies would.
+        for _ in 0..MAX_WRONG_CODES {
+            let session = session();
+            plant_code(&state, &session).await;
+            assert!(!guess(session, "000000").await.success);
+        }
+        let locked = session();
+        plant_code(&state, &locked).await;
+        let refused = guess(locked, "123456").await;
+        assert!(!refused.success, "the right code is refused too");
+        assert!(refused.error.unwrap().contains("for this address"));
+
+        for _ in 1..MAX_CODES_SENT {
+            start(&state, &config, &session()).await.unwrap();
+        }
+        let refused = start(&state, &config, &session()).await;
+        assert!(matches!(refused, Err(AuthError::Unauthorized(_))));
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CODES_SENT as usize
+        );
     }
 
     #[tokio::test]
@@ -1907,7 +1914,7 @@ mod tests {
             ..passkey_only(true)
         };
         let session = session();
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
 
         let code = submit_code(&state, &config, &session).await;
         assert!(matches!(code, Err(AuthError::Unauthorized(_))));
@@ -1932,7 +1939,7 @@ mod tests {
         let session = session();
 
         assert!(start(&state, &config, &session).await.is_err());
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
         assert!(submit_code(&state, &config, &session).await.is_err());
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -1951,7 +1958,7 @@ mod tests {
         assert!(resp.otp_sent);
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
         let verified = submit_code(&state, &config, &session).await.unwrap().0;
         assert!(verified.success);
     }
@@ -1977,7 +1984,7 @@ mod tests {
         assert!(fallback.otp_sent);
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
         let verified = submit_code(&state, &config, &session).await.unwrap().0;
         assert!(verified.success);
     }
@@ -2061,7 +2068,7 @@ mod tests {
         let (state, sent) = state_with_passkey(false);
         let config = passkey_only(true);
         let session = session();
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
         session
             .insert(super::LOGIN_EMAIL_KEY, "me@example.com")
             .await
@@ -2127,7 +2134,7 @@ mod tests {
         .await;
         assert!(matches!(fallback, Err(AuthError::Unauthorized(_))));
 
-        plant_code(&session).await;
+        plant_code(&state, &session).await;
         let resend = super::resend_otp_handler(Extension(state), Extension(config), session).await;
         assert!(matches!(resend, Err(AuthError::Unauthorized(_))));
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2230,8 +2237,9 @@ mod tests {
         };
 
         let by_code = session();
-        plant_code(&by_code).await;
-        let _ = submit_code(&fresh_state(), &config, &by_code).await;
+        let state = fresh_state();
+        plant_code(&state, &by_code).await;
+        let _ = submit_code(&state, &config, &by_code).await;
         assert_ne!(
             signed_in_as(&by_code).await.as_deref(),
             Some("b"),
