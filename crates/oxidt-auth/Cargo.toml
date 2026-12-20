@@ -166,7 +166,9 @@ name = "oxidt-auth"
 # IP limiter counts an IPv6 client by its /64. Codes in flight during the
 # upgrade have to be requested again. Breaking: `AuthState` gains a required
 # `otp: OtpGuard`; an app with several replicas must give them one key.
-version = "0.23.0"
+# 0.24.0 uses tower-sessions 0.15. Apps must update their session middleware
+# and stores together so the router and extractors use the same Session type.
+version = "0.24.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -185,7 +187,7 @@ thiserror = { workspace = true }
 # Server dependencies
 async-trait = { version = "0.1", optional = true }
 axum = { version = "0.8.8", optional = true }
-tower-sessions = { version = "0.14", default-features = false, features = [
+tower-sessions = { version = "0.15", default-features = false, features = [
     "axum-core",
 ], optional = true }
 # rustls, not the default native-tls: it keeps the build off OpenSSL, which
@@ -255,7 +257,7 @@ subtle = "2.6.1"
 [dev-dependencies]
 # The attempt-counter tests drive real `Session` handles against an in-memory
 # store, the way concurrent requests carrying one cookie do in production.
-tower-sessions = { version = "0.14", features = ["memory-store"] }
+tower-sessions = { version = "0.15", features = ["memory-store"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 ephyra = "0.0.1"
 # The Topcoat test serves the auth session through a real Topcoat router.
