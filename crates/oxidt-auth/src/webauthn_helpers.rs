@@ -335,6 +335,16 @@ pub(crate) async fn wasm_post_json<R: for<'de> serde::Deserialize<'de>>(
         .map_err(|_| "Invalid response".to_string())?;
 
     if !resp.ok() {
+        // The auth handlers return plain text. Proxy errors can contain JSON or HTML.
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if resp.status() == 404 || !content_type.starts_with("text/plain") {
+            return Err("The service is unavailable. Refresh the page and try again.".into());
+        }
         let text = JsFuture::from(
             resp.text()
                 .map_err(|_| "Failed to read response".to_string())?,
