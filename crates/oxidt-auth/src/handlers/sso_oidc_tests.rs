@@ -999,6 +999,60 @@ async fn the_issuer_is_neither_csrf_checked_nor_rate_limited() {
 }
 
 #[tokio::test]
+async fn a_burst_of_logout_tokens_fetches_the_keys_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // An issuer whose keys take a moment, counting how often they are read.
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let keys = format!("http://{}/jwks", listener.local_addr().unwrap());
+    let counted = fetches.clone();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fails = broken.clone();
+    let router = Router::new().route(
+        "/jwks",
+        get(move || async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if fails.load(Ordering::SeqCst) {
+                return axum::Json(json!({}));
+            }
+            axum::Json(json!({ "keys": [{
+                "kty": "RSA", "alg": "RS256", "use": "sig", "kid": KID, "n": MODULUS, "e": "AQAB",
+            }]}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let issuer = mock_issuer_with(|doc| doc["jwks_uri"] = json!(keys)).await;
+
+    async fn burst(cache: &Arc<JwksCache>, token: &str) -> Vec<Result<(), JwtError>> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let (cache, token) = (cache.clone(), token.to_string());
+            tasks.spawn(async move { cache.validate_logout_token(&token).await.map(drop) });
+        }
+        tasks.join_all().await
+    }
+
+    // The issuer is failing: one try, and every caller hears "try again".
+    let token = sign_logout(&logout_claims(&issuer, "idp-1"));
+    let cache = Arc::new(JwksCache::oidc(&issuer, CLIENT_ID));
+    let results = burst(&cache, &token).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(JwtError::JwksFetchFailed)))
+    );
+    assert_eq!(fetches.swap(0, Ordering::SeqCst), 1, "while failing");
+
+    // It answers: every logout of the burst goes through on one fetch.
+    broken.store(false, Ordering::SeqCst);
+    let cache = Arc::new(JwksCache::oidc(&issuer, CLIENT_ID));
+    assert!(burst(&cache, &token).await.iter().all(Result::is_ok));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "while answering");
+}
+
+#[tokio::test]
 async fn an_app_that_does_not_record_logouts_answers_501() {
     let issuer = mock_issuer(None).await;
     let browser = app(&issuer, Arc::default()).await;
