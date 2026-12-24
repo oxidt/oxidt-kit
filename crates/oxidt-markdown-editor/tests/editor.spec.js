@@ -588,6 +588,20 @@ test('a link that runs script reaches the host without an address', async ({ pag
     expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual([null, null, null, null, 'mailto:a@b.c']);
 });
 
+test('a wiki link that runs script reaches the host without an address', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(page.locator('.md-wiki-link')).toHaveText(['Plan']);
+    await page.evaluate(() => { window.hrefs = { p1: 'javascript:alert(1)' }; window.titles.p1 = 'Bad'; });
+    await page.locator('oxidt-markdown-editor').evaluate(el => el.editor.refreshLinks());
+    await expect(page.locator('.md-wiki-link')).toHaveText(['Bad']);
+    // Shown, then as source with the cursor in it.
+    await page.locator('.md-wiki-link').click({ modifiers: ['ControlOrMeta'] });
+    await page.locator('.md-wiki-link').click();
+    await page.locator('.md-link', { hasText: 'p1' }).click({ modifiers: ['ControlOrMeta'] });
+    const link = { kind: 'wiki', target: 'p1', href: null };
+    expect(await page.evaluate(() => window.links)).toEqual([link, link]);
+});
+
 test('link and image addresses drop their brackets and escapes', async ({ page }) => {
     await page.goto('/?wiki');
     await expect(field(page)).toBeVisible();

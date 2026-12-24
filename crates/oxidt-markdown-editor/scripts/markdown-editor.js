@@ -618,8 +618,7 @@ function linkAt(state, pos) {
         if (node.name === "Link") {
             const url = node.getChild("URL");
             if (!url) return null;
-            const href = address(state, url);
-            return { kind: "link", target: null, href: runsScript(href) ? null : href };
+            return { kind: "link", target: null, href: address(state, url) };
         }
     }
     return null;
@@ -647,6 +646,7 @@ function activateLink(textarea, event, view) {
         link = pos == null ? null : linkAt(view.state, pos);
     }
     if (!link) return false;
+    if (runsScript(link.href)) link.href = null;
     const claimed = !textarea.dispatchEvent(new CustomEvent("markdown-link", { bubbles: true, cancelable: true, detail: link }));
     if (claimed) event.preventDefault();
     return claimed;

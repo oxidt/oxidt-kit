@@ -94,8 +94,8 @@ Cmd/Ctrl+click while editing, or a plain click when read-only, on a shown
 `[[link]]`, its source, or a Markdown link with a destination sends
 `markdown-link` with `{ kind: "wiki" | "link", target, href }` (`target` is
 the `[[…]]` target; `href` is the host's answer or the link's destination, or
-`null` for a `javascript:`, `vbscript:` or `data:` one: the text may be someone
-else's, and opening it would run their script in your page).
+`null` when either is a `javascript:`, `vbscript:` or `data:` one: it may be
+someone else's, and opening it would run their script in your page).
 Call `preventDefault()` to claim it: the click then does nothing else.
 
 ```js
