@@ -792,3 +792,51 @@ async fn a_new_allowance_replaces_the_active_one(pool: PgPool) {
     assert_eq!(submit_as(&agent, principal()).await.1, "pending");
     assert_eq!(submit_as(&next_version, principal()).await.1, "queued");
 }
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Payment {
+    #[schemars(range(max = 1e18))]
+    amount: f64,
+}
+struct Pay;
+impl Action for Pay {
+    type Input = Payment;
+    type Output = Payment;
+    async fn execute(&self, _: ActionContext<'_>, input: Payment) -> Result<Payment, ToolError> {
+        Ok(input)
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn floats_changed_by_storage_still_match_their_own_request(pool: PgPool) {
+    setup(&pool).await;
+    let mut agent = Agent::new();
+    let mut actions = Actions::new(pool.clone());
+    actions
+        .register(
+            &mut agent,
+            Capability::new("pay", "Pay", "notes:write", Effect::Write),
+            Pay,
+        )
+        .unwrap();
+    // The first reads back from JSONB one bit off, the second as an integer.
+    for amount in [984.5957688546605, 1e16] {
+        let id = Uuid::new_v4();
+        let submit = async |amount: f64| {
+            let request = json!({"request_id":id,"arguments":{"amount":amount}});
+            agent.invoke(principal(), "pay", request).await
+        };
+        for _ in 0..2 {
+            assert_eq!(submit(amount).await.unwrap()["status"], "pending");
+        }
+        assert_eq!(submit(amount + 2.0).await.unwrap_err().code, "conflict");
+        let resolver = Resolver(AtomicBool::new(true));
+        actions
+            .decide(&reviewer(), id, true, &resolver)
+            .await
+            .unwrap();
+        run_next(&pool, &actions).await;
+        let row = actions.get(&principal(), id).await.unwrap();
+        assert_eq!(row.status, "completed");
+    }
+}

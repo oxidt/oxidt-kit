@@ -506,13 +506,19 @@ impl Actions {
         row: &RequestRecord,
         resolver: &R,
     ) -> Result<Option<Principal>, sqlx::Error> {
-        let Some(entry) = self
-            .entries
-            .get(&row.name)
-            .filter(|entry| entry.definition == row.definition)
-        else {
+        let Some(entry) = self.entries.get(&row.name) else {
             return Ok(None);
         };
+        // Compared in the database: see `submit`.
+        let unchanged: bool =
+            sqlx::query_scalar("SELECT definition=$2 FROM agent_actions WHERE id=$1")
+                .bind(row.id)
+                .bind(&entry.definition)
+                .fetch_one(&mut *connection)
+                .await?;
+        if !unchanged {
+            return Ok(None);
+        }
         let identity = row.identity();
         Ok(resolver
             .resolve(connection, &identity)
@@ -751,7 +757,18 @@ async fn submit(
     if !row.identity().matches(&principal) {
         return Err(Error::Unavailable);
     }
-    if row.name != capability.name || row.definition != *definition || row.arguments != arguments {
+    // Compared in the database: JSONB stores exact decimals, but reading them back
+    // can change a float (1e16 returns as an integer, others move by one bit).
+    let same: bool = sqlx::query_scalar(
+        "SELECT name=$2 AND definition=$3 AND arguments=$4 FROM agent_actions WHERE id=$1",
+    )
+    .bind(id)
+    .bind(&capability.name)
+    .bind(definition)
+    .bind(&arguments)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !same {
         return Err(Error::Conflict);
     }
     if inserted == 1 && status == "queued" {
