@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{Allowlist, OAuthError, Scopes, allowlist::is_loopback};
+use crate::{Allowlist, OAuthError, Scopes};
 
 /// `state` is echoed back verbatim; bound it so a pending request stays small.
 const MAX_STATE: usize = 2048;
@@ -149,14 +149,26 @@ pub fn validate(
 
 /// Is `asked` the callback `registered`? Equal strings, except that an `http`
 /// loopback callback may differ in its port: a native app listens on whatever
-/// port is free (RFC 8252 §7.3, RFC 9700 §2.1).
+/// port is free (RFC 8252 §7.3, RFC 9700 §2.1). Compared as written: a parsed
+/// URL has its `..`, its letter case and its line breaks already tidied away.
 fn is_registered(registered: &str, asked: &str) -> bool {
-    let without_port = |uri: &str| {
-        let mut url = Url::parse(uri).ok()?;
-        (url.scheme() == "http" && is_loopback(&url) && url.set_port(None).is_ok()).then_some(url)
-    };
     registered == asked
-        || without_port(registered).is_some_and(|url| without_port(asked) == Some(url))
+        || without_port(registered).is_some_and(|parts| without_port(asked) == Some(parts))
+}
+
+/// The host and the path of an `http` loopback callback, port left out.
+fn without_port(uri: &str) -> Option<(&str, &str)> {
+    let uri = uri.strip_prefix("http://")?;
+    ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .find_map(|host| {
+            let rest = uri.strip_prefix(host)?;
+            let path = match rest.strip_prefix(':') {
+                Some(port) => port.trim_start_matches(|c: char| c.is_ascii_digit()),
+                None => rest,
+            };
+            (path.is_empty() || path.starts_with('/')).then_some((host, path))
+        })
 }
 
 /// `redirect_uri` with `params` appended to its query — the authorization
@@ -316,6 +328,55 @@ mod tests {
             assert_eq!(
                 ask(registered, asked, &never).unwrap_err(),
                 AuthorizeError::InvalidRedirectUri
+            );
+        }
+        // Anything but the port differs, if only in the spelling.
+        let registered = "http://localhost:3118/callback";
+        for asked in [
+            "http://localhost:4000/other/../callback",
+            "http://localhost:4000/%2e%2e/callback",
+            "http://localhost:4000/./callback",
+            "http://localhost:4000//callback",
+            "http://localhost:4000\\callback",
+            "http://localhost:4000/callback/",
+            "http://localhost:4000/Callback",
+            "http://localhost:4000/%63allback",
+            "http://localhost:4000/call\tback",
+            "http://localhost:4000/callback ",
+            " http://localhost:4000/callback",
+            "http://localhost:4000/callback?",
+            "http://localhost:4000/callback?a=b",
+            "http://localhost:4000/callback#",
+            "http://localhost:4000/callback#a",
+            "http://localhost:4000",
+            "http://localhost:4000?/callback",
+            "http://localhost:4000#/callback",
+            "http://@localhost:4000/callback",
+            "http://:@localhost:4000/callback",
+            "http://user@localhost:4000/callback",
+            "http://localhost:4000@evil.test/callback",
+            "http://localhost:@evil.test/callback",
+            "http://localhost:4000:1/callback",
+            "http://localhost:65536/callback",
+            "http://localhost:+1/callback",
+            "http://localhost:4000.evil.test/callback",
+            "http://localhost.evil.test:4000/callback",
+            "http://localhost.:4000/callback",
+            "http://LOCALHOST:4000/callback",
+            "http://local\nhost:4000/callback",
+            "http://127.0.0.1:4000/callback",
+            "http://127.1:4000/callback",
+            "http://[::1]:4000/callback",
+            "HTTP://localhost:4000/callback",
+            "http:/localhost:4000/callback",
+            "http:localhost:4000/callback",
+            "http:\\\\localhost:4000/callback",
+            "https://localhost:4000/callback",
+        ] {
+            assert_eq!(
+                ask(registered, asked, &list).unwrap_err(),
+                AuthorizeError::InvalidRedirectUri,
+                "{asked:?}"
             );
         }
         for (registered, asked) in [
