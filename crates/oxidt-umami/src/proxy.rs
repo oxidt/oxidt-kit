@@ -89,14 +89,12 @@ pub async fn script() -> Response {
         }
         // Serve a stale copy rather than nothing: analytics being briefly wrong
         // beats an error in the console of every page on the site.
-        Err(e) => match SCRIPT_CACHE.read().ok().and_then(|c| c.clone()) {
-            Some((body, _)) => {
+        Err(e) => match SCRIPT_CACHE.write().ok().as_mut().and_then(|c| c.as_mut()) {
+            Some((body, at)) => {
                 tracing::warn!(error = %e, "umami script refresh failed; serving stale copy");
                 // Not every visitor waits for the next failure: try again in an hour.
-                if let Ok(mut cache) = SCRIPT_CACHE.write() {
-                    *cache = Some((body.clone(), Instant::now()));
-                }
-                js(body)
+                *at = Instant::now();
+                js(body.clone())
             }
             None => {
                 tracing::warn!(error = %e, "umami script unavailable");
