@@ -264,7 +264,10 @@ async fn work<H: Handler>(
             break;
         }
         if schedules {
-            match AssertUnwindSafe(handler.schedule()).catch_unwind().await {
+            match AssertUnwindSafe(async { handler.schedule().await })
+                .catch_unwind()
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::error!(%error, "Job scheduler failed"),
                 Err(_) => tracing::error!("Job scheduler panicked"),
@@ -337,10 +340,12 @@ async fn attempt<H: Handler>(
     job: &Job,
     renew_every: Duration,
 ) -> Option<Result<(), JobFailure>> {
-    let run = tokio::time::timeout(
-        handler.attempt_timeout(job),
-        AssertUnwindSafe(handler.execute(job)).catch_unwind(),
-    );
+    // Both handler calls run inside the guarded future: either can panic before
+    // there is a future of its own to poll.
+    let run = AssertUnwindSafe(async {
+        tokio::time::timeout(handler.attempt_timeout(job), handler.execute(job)).await
+    })
+    .catch_unwind();
     let keep_lease = async {
         let mut give_up_at = Instant::now() + renew_every * 2;
         loop {
@@ -361,8 +366,8 @@ async fn attempt<H: Handler>(
     tokio::select! {
         outcome = run => Some(match outcome {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(JobFailure::Safe("Job panicked")),
-            Err(_) => Err(JobFailure::Safe("Job timed out")),
+            Ok(Err(_)) => Err(JobFailure::Safe("Job timed out")),
+            Err(_) => Err(JobFailure::Safe("Job panicked")),
         }),
         () = keep_lease => {
             tracing::warn!(job_id=%job.id, "Job lease lost, dropping attempt");
@@ -676,6 +681,42 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Panics before its future is ever polled: in `attempt_timeout`, or in
+    /// the synchronous part of an `execute` that is not an `async fn`.
+    #[derive(Clone)]
+    struct Unpolled(PgPool);
+    impl Handler for Unpolled {
+        fn pool(&self) -> &PgPool {
+            &self.0
+        }
+        #[allow(clippy::manual_async_fn)]
+        fn execute(&self, job: &Job) -> impl Future<Output = Result<(), JobFailure>> + Send {
+            assert!(job.kind != "execute", "told to panic");
+            async { Ok(()) }
+        }
+        fn attempt_timeout(&self, job: &Job) -> Duration {
+            assert!(job.kind != "timeout", "told to panic");
+            ATTEMPT_TIMEOUT
+        }
+        async fn schedule(&self) -> Result<(), sqlx::Error> {
+            Ok(())
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn panics_before_the_first_poll_are_failed_attempts(pool: PgPool) {
+        setup(&pool).await;
+        for kind in ["execute", "timeout"] {
+            add_scripted(&pool, kind, 0, serde_json::json!({})).await;
+            let job = claim(&pool).await.unwrap().unwrap();
+            let outcome = attempt(&Unpolled(pool.clone()), &job, LEASE_RENEWAL).await;
+            assert!(matches!(
+                outcome,
+                Some(Err(JobFailure::Safe("Job panicked")))
+            ));
+        }
     }
 
     #[sqlx::test(migrations = false)]
