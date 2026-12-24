@@ -505,6 +505,12 @@ pub async fn start_session(
         }
 
         if !registration_allowed(&auth_state, &auth_config, &email).await? {
+            // The password step admits an address whatever the policy says, so
+            // the policy must not hide it. Every send path asks the policy
+            // again (`ensure_code_recipient`), so none mails this address.
+            if auth_config.password_login {
+                return password_step_response(&auth_state, &auth_config);
+            }
             info!("Registration refused for '{email}' (not permitted to register)");
             // Nothing later in this session may mail the refused address.
             session.remove::<String>(LOGIN_EMAIL_KEY).await?;
@@ -1933,6 +1939,41 @@ mod tests {
             assert!(resent.success);
             assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn closed_registration_still_reaches_the_password_step() {
+        // The operator's credential, for an address with no account yet that
+        // the allowlist does not name, on a deployment that also has SMTP.
+        let store = Arc::new(OneUserStore {
+            user: Some(existing()),
+            password: Some(("admin@example.com".to_string(), "hunter2".to_string())),
+            ..Default::default()
+        });
+        let (state, sent) = state_with_email(store);
+        let session = session();
+
+        let resp = start_session(
+            Extension(state.clone()),
+            Extension(closed_registration()),
+            session.clone(),
+            axum::http::HeaderMap::new(),
+            Json(StartSessionRequest {
+                email: "admin@example.com".to_string(),
+                redirect_url: None,
+            }),
+        )
+        .await
+        .expect("the password step admits it whatever the policy says")
+        .0;
+        assert!(resp.password && !resp.otp_sent && !resp.is_new_user);
+
+        // The emailed code stays refused for it.
+        let fallback =
+            passkey_fallback_to_otp(Extension(state), Extension(closed_registration()), session)
+                .await;
+        assert!(matches!(fallback, Err(AuthError::Unauthorized(_))));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
