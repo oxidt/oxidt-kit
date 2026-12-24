@@ -373,7 +373,6 @@ pub struct Subscription {
     pub status: String,
     pub product: Expandable<Product>,
     pub customer: Expandable<Customer>,
-    /// Absent from webhook payloads; present when fetched from the API.
     #[serde(default)]
     pub items: Vec<SubscriptionItem>,
     /// The last paid transaction; changes on every renewal.
@@ -602,8 +601,8 @@ pub fn verify_webhook(secret: &str, signature: &str, body: &[u8]) -> Result<Even
 }
 
 /// Verify the query string Creem appends to `success_url`. Pass everything after
-/// the `?`. The canonical string is the non-empty parameters in URL order as
-/// `key=value`, then `salt=<api key>`, joined with `|` and hashed with SHA-256 —
+/// the `?`. The canonical string is the parameters that are neither empty nor
+/// `null`, in URL order as `key=value`, then `salt=<api key>`, joined with `|` and hashed with SHA-256 —
 /// a plain digest, not an HMAC, so the API key is the only shared secret.
 ///
 /// A valid signature proves the redirect came from Creem; it does not prove the
@@ -624,7 +623,7 @@ pub fn verify_return_url(api_key: &str, query: &str) -> Result<(), Error> {
             signature = Some(value.into_owned());
             continue;
         }
-        if value.is_empty() {
+        if value.is_empty() || value == "null" {
             continue;
         }
         data.push_str(&key);
@@ -1142,6 +1141,10 @@ mod tests {
         assert!(verify_return_url(key, &format!("{query}&signature={sig}")).is_err());
         assert!(verify_return_url(key, "checkout_id=ch_1").is_err());
         assert!(verify_return_url(key, "checkout_id=ch_1&signature=zz").is_err());
+
+        // Creem leaves a literal `null` out of what it signs, like an empty value.
+        let query = query.replace("customer_id=", "customer_id=null");
+        assert!(verify_return_url(key, &query).is_ok());
 
         // request_id is signed where present, and values arrive percent-encoded.
         let sig = signed("checkout_id=ch_1|request_id=org 1|salt=creem_test_key");
