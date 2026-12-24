@@ -93,7 +93,9 @@ target to `{ title, href }`, or `null` when it resolves to nothing.
 Cmd/Ctrl+click while editing, or a plain click when read-only, on a shown
 `[[link]]`, its source, or a Markdown link with a destination sends
 `markdown-link` with `{ kind: "wiki" | "link", target, href }` (`target` is
-the `[[…]]` target; `href` is the host's answer or the link's destination).
+the `[[…]]` target; `href` is the host's answer or the link's destination, or
+`null` for a `javascript:`, `vbscript:` or `data:` one: the text may be someone
+else's, and opening it would run their script in your page).
 Call `preventDefault()` to claim it: the click then does nothing else.
 
 ```js

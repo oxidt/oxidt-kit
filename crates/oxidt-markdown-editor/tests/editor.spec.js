@@ -578,3 +578,22 @@ test('applyRemote keeps [[links]] shown and resolves new ones', async ({ page })
     await expect(source(page)).toHaveValue('Also [[p2]]. See [[p1]] and [[gone]].');
     await expect(page.locator('.md-wiki-link')).toHaveText(['Brief', 'Plan']);
 });
+
+test('a link that runs script reaches the host without an address', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(field(page)).toBeVisible();
+    await write(page, '[one](javascript:alert(1)) [two](<JAVA\tscript:alert(1)>) [three](javascript\\:alert(1)) [four](data:text/html,x) [five](mailto:a@b.c)\n\nend');
+    await page.keyboard.press('ControlOrMeta+End');
+    for (const name of ['one', 'two', 'three', 'four', 'five']) await page.locator('.md-link', { hasText: name }).click({ modifiers: ['ControlOrMeta'] });
+    expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual([null, null, null, null, 'mailto:a@b.c']);
+});
+
+test('link and image addresses drop their brackets and escapes', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(field(page)).toBeVisible();
+    await write(page, '[one](<https://example.com/a b>) [two](https://example.com/A_\\(b\\)) ![pic](<a b.png>)\n\nend');
+    await page.keyboard.press('ControlOrMeta+End');
+    for (const name of ['one', 'two']) await page.locator('.md-link', { hasText: name }).click({ modifiers: ['ControlOrMeta'] });
+    expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual(['https://example.com/a b', 'https://example.com/A_(b)']);
+    await expect(page.locator('img.md-image')).toHaveAttribute('src', 'a b.png');
+});

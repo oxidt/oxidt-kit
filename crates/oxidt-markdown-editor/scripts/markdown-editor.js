@@ -121,6 +121,15 @@ export const wikiLinkField = StateField.define({
     },
 });
 
+/// The address a `URL` node names, without its `<…>` and backslash escapes.
+const address = (state, url) => state.sliceDoc(url.from, url.to)
+    .replace(/^<(.*)>$/, "$1").replace(/\\([!-/:-@[-`{-~])/g, "$1");
+
+/// Whether opening `href` could run script. The text may be someone else's.
+function runsScript(href) {
+    try { return /^(javascript|vbscript|data):$/.test(new URL(href, "https://localhost").protocol); } catch { return false; }
+}
+
 const literal = new Set(["InlineCode", "FencedCode", "CodeBlock", "HTMLBlock", "HTMLTag", "URL", "Image", "Autolink", "Comment", "CommentBlock", "ProcessingInstruction"]);
 
 /// The `[[target|label]]` links on the lines from `from` to `to`, outside code, HTML,
@@ -280,7 +289,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
                 const close = node.getChildren("LinkMark").find(mark => state.sliceDoc(mark.from, mark.to) === "]");
                 if (url && close && !editing(from, to)) {
                     const alt = state.sliceDoc(from + 2, close.from);
-                    result.push(Decoration.replace({ widget: new ImageWidget(state.sliceDoc(url.from, url.to), alt) }).range(from, to));
+                    result.push(Decoration.replace({ widget: new ImageWidget(address(state, url), alt) }).range(from, to));
                 }
                 return false;
             }
@@ -607,7 +616,9 @@ function linkAt(state, pos) {
         if (node.name === "Image") return null;
         if (node.name === "Link") {
             const url = node.getChild("URL");
-            return url ? { kind: "link", target: null, href: state.sliceDoc(url.from, url.to) } : null;
+            if (!url) return null;
+            const href = address(state, url);
+            return { kind: "link", target: null, href: runsScript(href) ? null : href };
         }
     }
     return null;
