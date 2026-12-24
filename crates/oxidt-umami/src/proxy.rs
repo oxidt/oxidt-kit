@@ -163,6 +163,12 @@ async fn forward(host: &str, incoming: Request) -> Response {
         request = request.header(header::USER_AGENT, ua);
     }
 
+    // The tracker hands back the token of the previous answer. Without it Umami
+    // starts a new visit at every full hour, in the middle of one.
+    if let Some(cache) = headers.get("x-umami-cache") {
+        request = request.header("x-umami-cache", cache);
+    }
+
     match request.send().await {
         Ok(upstream) => {
             let status =
@@ -248,6 +254,27 @@ mod tests {
         let host = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         host
+    }
+
+    #[tokio::test]
+    async fn a_beacon_carries_the_visit_and_nothing_private() {
+        let echo = |headers: HeaderMap| async move {
+            let names = ["x-umami-cache", "user-agent", "x-forwarded-for", "cookie"];
+            names
+                .map(|name| headers.get(name).map_or("-", |v| v.to_str().unwrap()))
+                .join("|")
+        };
+        let host = upstream(Router::new().route("/api/send", post(echo))).await;
+        let beacon = Request::post("/api/send")
+            .header("x-umami-cache", "visit-token")
+            .header("user-agent", "Browser")
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("cookie", "session=secret")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = forward(&host, beacon).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024).await;
+        assert_eq!(&body.unwrap()[..], b"visit-token|Browser|203.0.113.9|-");
     }
 
     #[tokio::test]
