@@ -176,14 +176,14 @@ class Bullet extends WidgetType {
 
 // Ticking the box rewrites the marker in the Markdown, as typing would.
 class TaskBox extends WidgetType {
-    constructor(checked) { super(); this.checked = checked; }
-    eq(other) { return other.checked === this.checked; }
+    constructor(checked, locked) { super(); this.checked = checked; this.locked = locked; }
+    eq(other) { return other.checked === this.checked && other.locked === this.locked; }
     toDOM(view) {
         const box = document.createElement("input");
         box.type = "checkbox";
         box.className = "md-task";
         box.checked = this.checked;
-        box.disabled = view.state.readOnly;
+        box.disabled = this.locked;
         box.addEventListener("mousedown", event => event.preventDefault());
         box.addEventListener("click", event => {
             event.preventDefault();
@@ -247,6 +247,7 @@ function activeLines(state, focused) {
 export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.length }]) {
     const result = [];
     const active = activeLines(state, focused);
+    const locked = state.readOnly || !state.facet(EditorView.editable);
     const editing = (from, to) => active.some(range => from <= range.to && to >= range.from);
     const mark = (from, to, className) => {
         if (from < to) result.push(Decoration.mark({ class: className }).range(from, to));
@@ -327,7 +328,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
                 }
             } else if (name === "TaskMarker") {
                 const checked = state.sliceDoc(from + 1, from + 2) !== " ";
-                if (!editing(from, to)) result.push(Decoration.replace({ widget: new TaskBox(checked) }).range(from, to));
+                if (!editing(from, to)) result.push(Decoration.replace({ widget: new TaskBox(checked, locked) }).range(from, to));
                 // The text after the marker, without the space between them.
                 if (checked) mark(state.sliceDoc(to, to + 1) === " " ? to + 1 : to, node.parent.to, "md-task-done");
             } else if (name === "Blockquote") {
@@ -348,7 +349,6 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
     if (resolved) {
         const covered = [];
         const seen = new Set();
-        const editable = !state.readOnly && state.facet(EditorView.editable);
         for (const range of ranges) for (const link of wikiLinks(state, range.from, range.to)) {
             if (seen.has(link.from)) continue;
             seen.add(link.from);
@@ -357,7 +357,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
             if (focused && within(state, link.from, link.to)) {
                 mark(link.from, link.to, "md-link");
             } else {
-                const widget = new WikiLinkWidget(link.label || answer.title, answer.href, link.target, editable ? openHint : "");
+                const widget = new WikiLinkWidget(link.label || answer.title, answer.href, link.target, locked ? "" : openHint);
                 covered.push(Decoration.replace({ widget }).range(link.from, link.to));
             }
         }
@@ -432,6 +432,7 @@ const livePreview = ViewPlugin.fromClass(class {
     constructor(view) { this.decorations = decorations(view.state, view.hasFocus, view.visibleRanges); }
     update(update) {
         if (update.docChanged || update.selectionSet || update.viewportChanged || update.focusChanged ||
+            update.startState.readOnly !== update.state.readOnly ||
             syntaxTree(update.startState) !== syntaxTree(update.state) ||
             update.state.field(wikiLinkField, false) !== update.startState.field(wikiLinkField, false)) {
             this.decorations = decorations(update.state, update.view.hasFocus, update.view.visibleRanges);

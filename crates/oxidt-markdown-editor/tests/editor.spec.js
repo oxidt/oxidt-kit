@@ -597,3 +597,17 @@ test('link and image addresses drop their brackets and escapes', async ({ page }
     expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual(['https://example.com/a b', 'https://example.com/A_(b)']);
     await expect(page.locator('img.md-image')).toHaveAttribute('src', 'a b.png');
 });
+
+test('checkboxes follow the field being disabled and enabled', async ({ page }) => {
+    const editor = page.locator('oxidt-markdown-editor');
+    await editor.evaluate(el => el.editor.setValue('- [ ] Task\n\nEnd', false));
+    const box = page.locator('input.md-task');
+    await expect(box).toBeEnabled();
+    await source(page).evaluate(el => { el.disabled = true; });
+    await expect(box).toBeDisabled();
+    await box.click({ force: true });
+    await expect(source(page)).toHaveValue('- [ ] Task\n\nEnd');
+    await source(page).evaluate(el => { el.disabled = false; });
+    await box.click();
+    await expect(source(page)).toHaveValue('- [x] Task\n\nEnd');
+});
