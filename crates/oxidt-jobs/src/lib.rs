@@ -508,6 +508,14 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn payload_floats_are_claimed_exactly_as_queued(pool: PgPool) {
+        setup(&pool).await;
+        let payload = serde_json::json!({ "amount": 984.5957688546605 });
+        add_scripted(&pool, "pay", 0, payload.clone()).await;
+        assert_eq!(claim(&pool).await.unwrap().unwrap().payload, payload);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn higher_priority_runs_first_among_due_jobs(pool: PgPool) {
         setup(&pool).await;
         add(&pool, 0, Utc::now() - chrono::Duration::minutes(5), None).await;
