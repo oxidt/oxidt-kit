@@ -10,7 +10,10 @@ use lettre::message::{Attachment, Mailbox, MultiPart};
 use lettre::transport::smtp::Error as SmtpError;
 use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, SmtpConnection, TlsParameters};
-use lettre::transport::smtp::extension::ClientId;
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{
+    ClientId, Extension, MailBodyParameter, MailParameter, ServerInfo,
+};
 use secrecy::ExposeSecret;
 
 use crate::error::{Error, Result};
@@ -179,18 +182,69 @@ impl Relay {
     }
 
     async fn transact(&self, envelope: &Envelope, raw: &[u8]) -> Result<AsyncSmtpConnection> {
-        let mut conn = self.connect().await?;
-        conn.send(envelope, raw).await?;
+        let mut conn = self.connect().await.map_err(before_recipient)?;
+        let mail = mail_command(envelope, raw, conn.server_info())?;
+        conn.command(mail).await.map_err(before_recipient)?;
+        for to in envelope.to() {
+            conn.command(Rcpt::new(to.clone(), vec![])).await?;
+        }
+        conn.command(Data).await?;
+        conn.message(raw).await?;
         Ok(conn)
     }
 
     /// One attempt, with the timeout on each read and write.
     fn send_blocking(&self, envelope: &Envelope, raw: &[u8]) -> Result<()> {
-        let mut conn = self.connect_blocking()?;
-        conn.send(envelope, raw)?;
+        let mut conn = self.connect_blocking().map_err(before_recipient)?;
+        let mail = mail_command(envelope, raw, conn.server_info())?;
+        conn.command(mail).map_err(before_recipient)?;
+        for to in envelope.to() {
+            conn.command(Rcpt::new(to.clone(), vec![]))?;
+        }
+        conn.command(Data)?;
+        conn.message(raw)?;
         let _ = conn.set_timeout(Some(QUIT_TIMEOUT));
         let _ = conn.quit();
         Ok(())
+    }
+}
+
+/// `MAIL` with the extensions the message needs, as lettre's own `send` does it.
+fn mail_command(envelope: &Envelope, raw: &[u8], server: &ServerInfo) -> Result<Mail> {
+    let mut parameters = vec![];
+    let mut addresses = envelope.from().into_iter().chain(envelope.to());
+    for (needed, extension, parameter) in [
+        (
+            addresses.any(|a| !AsRef::<str>::as_ref(a).is_ascii()),
+            Extension::SmtpUtfEight,
+            MailParameter::SmtpUtfEight,
+        ),
+        (
+            !raw.is_ascii(),
+            Extension::EightBitMime,
+            MailParameter::Body(MailBodyParameter::EightBitMime),
+        ),
+    ] {
+        if needed {
+            if !server.supports_feature(extension) {
+                let e = format!("the SMTP relay does not support {extension}");
+                let e = io::Error::new(io::ErrorKind::Unsupported, e);
+                return Err(lettre::error::Error::Io(e).into());
+            }
+            parameters.push(parameter);
+        }
+    }
+    Ok(Mail::new(envelope.from().cloned(), parameters))
+}
+
+/// The relay has not heard of the recipient yet: a refusal is about our login,
+/// address or server. Not a `SmtpTransportError`: that one is permanent, and
+/// callers drop the recipient for it.
+fn before_recipient(e: SmtpError) -> Error {
+    if e.is_permanent() {
+        lettre::error::Error::Io(io::Error::other(e)).into()
+    } else {
+        e.into()
     }
 }
 
@@ -590,7 +644,18 @@ mod relay {
         let recipient = |rcpt| Answers { rcpt, ..HEALTHY };
         for (answers, permanent) in [
             (recipient("550 no such user"), true),
+            (recipient("550 5.1.1 <to@example.com>: User unknown"), true),
             (recipient("450 try later"), false),
+            (sender("550 sender not verified"), false),
+            // Postfix answers `MAIL` with 250 and refuses the sender here.
+            (
+                recipient("553 5.7.1 <from@example.com>: Sender address rejected"),
+                false,
+            ),
+            (
+                recipient("550 5.1.8 <from@example.com>: Domain not found"),
+                false,
+            ),
             (sender("530 authentication required"), false),
             (sender("535 bad credentials"), false),
         ] {
@@ -608,7 +673,10 @@ mod relay {
             assert_eq!(err.is_permanent(), permanent, "{answer}, blocking");
         }
 
-        for answers in [recipient("550 no such user"), sender("535 bad credentials")] {
+        for answers in [
+            recipient("550 no such user"),
+            sender("550 sender not verified"),
+        ] {
             let (config, seen) = relay(Some(answers));
             assert!(async_client(config).send_email(email()).await.is_err());
             assert_eq!(seen.lock().unwrap().connections, 1, "retried");
