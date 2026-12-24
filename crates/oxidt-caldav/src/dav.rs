@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Duration;
 
 use oxidt_egress::{Timeouts, UrlPolicy, check_url, guard_host_async, pinned_client};
@@ -18,8 +17,8 @@ const TIMEOUTS: Timeouts = Timeouts {
 /// from filling memory.
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// The most attributes one XML element may carry, and the most namespace
-/// prefixes one document may declare. Real answers use a handful of each. The
-/// parser's work grows with the square of the first and its memory with the
+/// prefixes that may be in scope at once. Real answers use a handful of each.
+/// The parser's work grows with the square of the first and its memory with the
 /// second times the elements, so without a limit [`MAX_BODY`] bytes can keep
 /// it busy for a minute or fill gigabytes.
 const MAX_ATTRIBUTES: usize = 64;
@@ -445,7 +444,8 @@ fn text_of(node: roxmltree::Node) -> String {
 /// tags the way the parser does; where the two could part, the document is
 /// malformed and the parser stops there.
 fn within_limits(xml: &str) -> bool {
-    let mut prefixes = HashSet::new();
+    // The prefixes in scope, and how many there were outside each open element.
+    let (mut prefixes, mut open_elements) = (Vec::new(), Vec::new());
     let mut rest = xml;
     while let Some((_, markup)) = rest.split_once('<') {
         rest = markup;
@@ -457,6 +457,7 @@ fn within_limits(xml: &str) -> bool {
             rest = inside.split_once(close).map_or("", |(_, after)| after);
             continue;
         }
+        let outside = prefixes.len();
         let (mut quote, mut attributes) = (None, 0);
         for (at, c) in markup.char_indices() {
             match (quote, c) {
@@ -472,14 +473,21 @@ fn within_limits(xml: &str) -> bool {
                         .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
                         .next()
                         .unwrap_or_default();
-                    if name.starts_with("xmlns:") {
-                        prefixes.insert(name);
+                    if name.starts_with("xmlns:") && !prefixes.contains(&name) {
+                        prefixes.push(name);
                     }
                     if attributes > MAX_ATTRIBUTES || prefixes.len() > MAX_PREFIXES {
                         return false;
                     }
                 }
                 (None, '>') => {
+                    if markup.starts_with('/') {
+                        prefixes.truncate(open_elements.pop().unwrap_or_default());
+                    } else if markup[..at].ends_with('/') {
+                        prefixes.truncate(outside);
+                    } else {
+                        open_elements.push(outside);
+                    }
                     rest = &markup[at..];
                     break;
                 }
@@ -641,9 +649,9 @@ mod tests {
         for hostile in [
             format!("<a {}/>", many(65, "a#='' ")),
             format!("<a {}/>", many(65, "xmlns:n#='u' ")),
-            // Prefixes spread over elements, single and double quotes, `=`
-            // spaced out, and a `>` inside a value.
-            format!("<a>{}</a>", many(65, "<b xmlns:n# = \"u>\"/>")),
+            // Prefixes spread over nested elements, `=` spaced out, and a `/>`
+            // inside a value; closed siblings give none of them back.
+            format!("<a>{}</a>", many(65, "<b xmlns:n# = \"u/>\"><c/><c></c>")),
             // Things that look like the start of a value or of a tag's end.
             format!("<a><!-- ' --><b {}/></a>", many(65, "a#='' ")),
             format!("<a><!--> <x y=' --><b {}/></a>", many(65, "a#='' ")),
@@ -666,6 +674,32 @@ mod tests {
         ] {
             assert_eq!(parse_multistatus(&text), Some(vec![]), "{text}");
         }
+    }
+
+    #[test]
+    fn prefixes_count_only_while_they_are_in_scope() {
+        // Each entry names its own prefix, as a generated answer may.
+        let entries: String = (0..200)
+            .map(|i| {
+                format!(
+                    "<n{i}:response xmlns:n{i}=\"DAV:\"><n{i}:href>/{i}</n{i}:href>\
+                     <x:y xmlns:x{i}='u' xmlns:x='u'/></n{i}:response>"
+                )
+            })
+            .collect();
+        let found = parse_multistatus(&format!(
+            "<multistatus xmlns=\"DAV:\">{entries}</multistatus>"
+        ));
+        let hrefs: Vec<_> = found.unwrap().into_iter().map(|r| r.href).collect();
+        assert_eq!(hrefs, (0..200).map(|i| format!("/{i}")).collect::<Vec<_>>());
+
+        // Declared again further in, it is still one prefix.
+        let again = format!(
+            "{}{}",
+            "<d:a xmlns:d='DAV:'>".repeat(65),
+            "</d:a>".repeat(65)
+        );
+        assert_eq!(parse_multistatus(&again), Some(vec![]));
     }
 
     #[test]
