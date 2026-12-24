@@ -509,6 +509,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_hides_the_access_token() {
+        let client = PolarClient::new(test_config("http://unused"));
+        assert!(!format!("{client:?}").contains("test_polar_token"));
+        assert!(!format!("{:?}", test_config("http://unused")).contains("test_polar_token"));
+    }
+
     // ============================================================
     // Tests for get_product_id_for_plan
     // ============================================================
