@@ -514,7 +514,11 @@ fn parse_multistatus(xml: &str) -> Option<Vec<Resource>> {
         return None;
     }
     let doc = roxmltree::Document::parse(xml).ok()?;
-    let responses = doc.descendants().filter(|n| is(n, DAV, "response"));
+    // Only the root's own: nested ones would each be read again by the outer.
+    let responses = doc
+        .root_element()
+        .children()
+        .filter(|n| is(n, DAV, "response"));
     Some(
         responses
             .map(|response| {
@@ -712,6 +716,21 @@ mod tests {
             "</d:a>".repeat(65)
         );
         assert_eq!(parse_multistatus(&again), Some(vec![]));
+    }
+
+    #[test]
+    fn a_response_inside_another_is_not_read_again() {
+        // Otherwise each of n levels copies all the text below it.
+        let (open, close) = (
+            "<response><propstat><status>HTTP/1.1 200 OK</status><prop><c:calendar-data>",
+            "</c:calendar-data></prop></propstat></response>",
+        );
+        let xml = format!(
+            "<multistatus xmlns=\"DAV:\" xmlns:c=\"{CALDAV}\">{}text{}</multistatus>",
+            open.repeat(100),
+            close.repeat(100)
+        );
+        assert_eq!(parse_multistatus(&xml).unwrap().len(), 1);
     }
 
     #[test]
