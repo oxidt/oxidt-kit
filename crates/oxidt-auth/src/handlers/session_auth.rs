@@ -1075,7 +1075,7 @@ pub async fn accept_tos_handler(
     let redirect_url = session
         .remove::<String>(crate::session::TOS_PENDING_REDIRECT_KEY)
         .await?
-        .unwrap_or_else(|| "/dashboard".to_string());
+        .unwrap_or_else(|| auth_config.default_post_login_url.clone());
 
     // Without the target: it can be an invitation link, whose path is a secret.
     info!("TOS v{} accepted by user {}", tos_version, user_data.id);
@@ -1087,4 +1087,49 @@ pub async fn accept_tos_handler(
         error: None,
         retry_after_seconds: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::shared::tests::{OneUserStore, state, victim};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn accepting_terms_twice_lands_on_the_apps_own_page() {
+        let store = Arc::new(OneUserStore::default());
+        let config = AuthConfig {
+            tos_version: Some("v1".to_string()),
+            default_post_login_url: "/app".to_string(),
+            ..Default::default()
+        };
+        let session =
+            tower_sessions::Session::new(None, Arc::<tower_sessions::MemoryStore>::default(), None);
+        let user = victim();
+        let data = LoggedInData {
+            id: user.id,
+            sub: user.sub,
+            email: user.email,
+            username: "victim".to_string(),
+            avatar_url: None,
+            id_token: String::new(),
+        };
+        crate::session::login_with_pending_terms(&session, &data, Some("/invite/1"))
+            .await
+            .unwrap();
+
+        for expected in ["/invite/1", "/app"] {
+            let user_session = crate::UserSession::from_session(&session).await.unwrap();
+            let resp = accept_tos_handler(
+                Extension(state(store.clone())),
+                Extension(config.clone()),
+                user_session,
+                session.clone(),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(resp.redirect_url.as_deref(), Some(expected));
+        }
+    }
 }
