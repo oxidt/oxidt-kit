@@ -35,18 +35,26 @@ pub enum AuthenticationStatus {
 }
 
 /// Subset of the FerrisKey `User` record we actually consume.
+///
+/// FerrisKey sends unset names, and the email of a service account, as `null`;
+/// they decode as empty strings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FerrisKeyUser {
     pub id: String,
     pub username: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub email: String,
     pub email_verified: bool,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub firstname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub lastname: String,
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 /// FerrisKey wraps list responses in `{ "data": [...] }`.
@@ -120,7 +128,18 @@ pub use crate::types::PasskeyInfo;
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthenticateResponse, AuthenticationStatus};
+    use super::{AuthenticateResponse, AuthenticationStatus, UsersResponse};
+
+    #[test]
+    fn a_user_without_names_or_email_does_not_fail_the_list() {
+        // FerrisKey serializes unset names and a service account's email as null.
+        let users: UsersResponse = serde_json::from_str(
+            r#"{"data":[{"id":"u-1","username":"svc","email":null,"email_verified":false,"enabled":true,"firstname":null,"lastname":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(users.data[0].email, "");
+        assert_eq!(users.data[0].firstname, "");
+    }
 
     #[test]
     fn passkey_success_preserves_login_url() {

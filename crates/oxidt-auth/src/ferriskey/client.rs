@@ -399,6 +399,49 @@ pub async fn create_user(
     Ok(body.data)
 }
 
+async fn get_user(
+    base: &str,
+    realm: &str,
+    service_token: &str,
+    user_id: &str,
+) -> AuthResult<FerrisKeyUser> {
+    let url = user_url(base, realm, user_id)?;
+    let resp = http().get(&url).bearer_auth(service_token).send().await?;
+    let body: UserResponse = json_or_error(resp, "get_user").await?;
+    Ok(body.data)
+}
+
+/// `PUT /users/{id}` with the user's complete record.
+///
+/// FerrisKey replaces the record instead of merging into it: a field left out
+/// of the body is reset (`email` and names to null, `email_verified` to false,
+/// `enabled` to true). So every update reads the user first and sends all of
+/// it back; a partial body would drop the address or re-enable a disabled
+/// account.
+async fn put_user(
+    base: &str,
+    realm: &str,
+    service_token: &str,
+    user: &FerrisKeyUser,
+    ctx: &str,
+) -> AuthResult<()> {
+    let or_null = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let url = user_url(base, realm, &user.id)?;
+    let resp = http()
+        .put(&url)
+        .bearer_auth(service_token)
+        .json(&json!({
+            "email": or_null(&user.email),
+            "email_verified": user.email_verified,
+            "enabled": user.enabled,
+            "firstname": or_null(&user.firstname),
+            "lastname": or_null(&user.lastname),
+        }))
+        .send()
+        .await?;
+    empty_or_error(resp, ctx).await
+}
+
 /// Mark a user's email as verified after a successful OTP / passkey check.
 pub async fn set_email_verified(
     base: &str,
@@ -407,14 +450,12 @@ pub async fn set_email_verified(
     user_id: &str,
     email: &str,
 ) -> AuthResult<()> {
-    let url = user_url(base, realm, user_id)?;
-    let resp = http()
-        .put(&url)
-        .bearer_auth(service_token)
-        .json(&json!({ "email": email, "email_verified": true }))
-        .send()
-        .await?;
-    empty_or_error(resp, "set_email_verified").await
+    let user = FerrisKeyUser {
+        email: email.to_string(),
+        email_verified: true,
+        ..get_user(base, realm, service_token, user_id).await?
+    };
+    put_user(base, realm, service_token, &user, "set_email_verified").await
 }
 
 /// Update a user's display name. FerrisKey splits this across `firstname` /
@@ -427,14 +468,12 @@ pub async fn update_display_name(
     user_id: &str,
     display_name: &str,
 ) -> AuthResult<()> {
-    let url = user_url(base, realm, user_id)?;
-    let resp = http()
-        .put(&url)
-        .bearer_auth(service_token)
-        .json(&json!({ "firstname": display_name, "lastname": "-" }))
-        .send()
-        .await?;
-    empty_or_error(resp, "update_display_name").await
+    let user = FerrisKeyUser {
+        firstname: display_name.to_string(),
+        lastname: "-".to_string(),
+        ..get_user(base, realm, service_token, user_id).await?
+    };
+    put_user(base, realm, service_token, &user, "update_display_name").await
 }
 
 /// List a user's credentials, classified by `credential_type`.
@@ -852,6 +891,53 @@ mod tests {
             )
         );
         assert!(head.contains("authorization: bearer svc-token\r\n"));
+    }
+
+    /// FerrisKey's `/users/{id}`: GET answers `user`, PUT records its body.
+    async fn user_endpoint(user: Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let puts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = puts.clone();
+        let router = axum::Router::new().route(
+            "/realms/oxidt/users/u-1",
+            axum::routing::get(move || async move { axum::Json(json!({ "data": user })) }).put(
+                move |axum::Json(body): axum::Json<Value>| async move {
+                    recorded.lock().unwrap().push(body);
+                    axum::Json(json!({}))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, puts)
+    }
+
+    #[tokio::test]
+    async fn a_user_update_sends_back_every_field_it_does_not_change() {
+        let (base, puts) = user_endpoint(json!({
+            "id": "u-1", "username": "ann@example.com", "email": "ann@example.com",
+            "email_verified": false, "enabled": false, "firstname": "Ann", "lastname": null,
+        }))
+        .await;
+        set_email_verified(&base, "oxidt", "svc-token", "u-1", "ann@example.com")
+            .await
+            .unwrap();
+        update_display_name(&base, "oxidt", "svc-token", "u-1", "Ann B")
+            .await
+            .unwrap();
+        let expected = |firstname: &str, lastname: Value, verified: bool| {
+            json!({
+                "email": "ann@example.com", "email_verified": verified, "enabled": false,
+                "firstname": firstname, "lastname": lastname,
+            })
+        };
+        assert_eq!(
+            *puts.lock().unwrap(),
+            [
+                expected("Ann", Value::Null, true),
+                expected("Ann B", json!("-"), false),
+            ]
+        );
     }
 
     #[tokio::test]
