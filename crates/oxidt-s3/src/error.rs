@@ -47,7 +47,8 @@ pub enum Error {
 impl Error {
     /// Whether retrying the same request later has a reasonable chance of
     /// succeeding: transport failures, 5xx, 429 (`SlowDown`) and 503, and the
-    /// same trouble reported inside a 200 (`copy`, `delete_many`).
+    /// same trouble reported inside a 200 (`copy`, `delete_many`), be it for one
+    /// key of a batch.
     ///
     /// The client already retries all but the last up to three times per
     /// call, so a `true` here means three attempts failed.
@@ -55,14 +56,16 @@ impl Error {
         match self {
             Error::Transport(_) => true,
             Error::Status { status, code, .. } => {
-                *status >= 500
-                    || *status == 429
-                    || matches!(
-                        code.as_deref(),
-                        Some("InternalError" | "SlowDown" | "ServiceUnavailable")
-                    )
+                *status >= 500 || *status == 429 || code.as_deref().is_some_and(is_transient_code)
+            }
+            Error::DeleteFailed { failed } => {
+                failed.iter().any(|(_, code)| is_transient_code(code))
             }
             _ => false,
         }
     }
+}
+
+fn is_transient_code(code: &str) -> bool {
+    matches!(code, "InternalError" | "SlowDown" | "ServiceUnavailable")
 }

@@ -226,3 +226,23 @@ async fn a_copy_needs_its_result() {
     .await;
     client.copy("a", "b").await.unwrap();
 }
+
+#[tokio::test]
+async fn a_batch_delete_with_retryable_failures_is_transient() {
+    for (code, transient) in [
+        ("InternalError", true),
+        ("SlowDown", true),
+        ("AccessDenied", false),
+    ] {
+        let (client, _) = answering(move |_| {
+            let body = format!(
+                "<DeleteResult><Error><Key>app/a</Key><Code>{code}</Code></Error></DeleteResult>"
+            );
+            response("200 OK", &body)
+        })
+        .await;
+        let err = client.delete_many(&["a"]).await.unwrap_err();
+        assert!(matches!(err, Error::DeleteFailed { .. }), "{err}");
+        assert_eq!(err.is_transient(), transient, "{code}");
+    }
+}
