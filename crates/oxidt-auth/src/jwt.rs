@@ -108,7 +108,7 @@ const LOGOUT_JWKS_REFRESH_FLOOR: Duration = Duration::from_secs(30);
 
 /// The same after a failed fetch, short enough that the logouts an issuer
 /// sends again once it recovers go through.
-const LOGOUT_JWKS_RETRY_FLOOR: Duration = Duration::from_secs(5);
+pub(crate) const LOGOUT_JWKS_RETRY_FLOOR: Duration = Duration::from_secs(5);
 
 /// Claims of a validated back-channel logout token.
 #[derive(Debug)]
@@ -146,7 +146,7 @@ pub struct JwksCache {
     /// Held while a logout token's key is fetched, so a burst of them shares
     /// one fetch; carries when the last such fetch failed. Logins never wait
     /// on it.
-    logout_fetch: tokio::sync::Mutex<Option<Instant>>,
+    pub(crate) logout_fetch: tokio::sync::Mutex<Option<Instant>>,
     http: reqwest::Client,
     /// Set by [`JwksCache::oidc`]: the issuer whose discovery document supplies
     /// the JWKS URL, the one accepted `iss` and the SSO endpoints.

@@ -1045,9 +1045,11 @@ async fn a_burst_of_logout_tokens_fetches_the_keys_once() {
     );
     assert_eq!(fetches.swap(0, Ordering::SeqCst), 1, "while failing");
 
-    // It answers: every logout of the burst goes through on one fetch.
+    // It answers, and the same cache is past its retry floor: every logout of
+    // the burst goes through on one fetch.
     broken.store(false, Ordering::SeqCst);
-    let cache = Arc::new(JwksCache::oidc(&issuer, CLIENT_ID));
+    let failed_at = std::time::Instant::now() - crate::jwt::LOGOUT_JWKS_RETRY_FLOOR;
+    assert!(cache.logout_fetch.lock().await.replace(failed_at).is_some());
     assert!(burst(&cache, &token).await.iter().all(Result::is_ok));
     assert_eq!(fetches.load(Ordering::SeqCst), 1, "while answering");
 }
