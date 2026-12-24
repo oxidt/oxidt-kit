@@ -29,6 +29,9 @@ tracing = { workspace = true, optional = true }
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "net", "time"] }
+
 [features]
 default = []
 server = ["dep:axum", "dep:reqwest", "dep:tracing"]

@@ -43,7 +43,8 @@ router
 `UMAMI_HOST` is the switch (e.g. `https://umami.example.com`). Unset, both
 routes 404 and the tag fails harmlessly — which is also what keeps local
 development out of the production statistics. The script is cached in-process
-for an hour and served stale on upstream failure.
+for an hour and served stale on upstream failure. Requests to Umami time out
+after 5 s.
 
 ## Client bridge (target-gated, no feature)
 
