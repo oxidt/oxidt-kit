@@ -840,3 +840,34 @@ async fn floats_changed_by_storage_still_match_their_own_request(pool: PgPool) {
         assert_eq!(row.status, "completed");
     }
 }
+
+#[sqlx::test(migrations = false)]
+async fn resubmitting_reports_the_live_status_without_waiting_for_the_attempt(pool: PgPool) {
+    setup(&pool).await;
+    let (agent, _) = registry(&pool, "1", Approval::NotRequired, false);
+    let id = Uuid::new_v4();
+    submit(&agent, id).await;
+    oxidt_jobs::claim(&pool).await.unwrap().unwrap();
+    // A running attempt holds the row lock until its handler is done.
+    let mut attempt = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM agent_actions WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *attempt)
+        .await
+        .unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(5), submit(&agent, id))
+        .await
+        .expect("a resubmission waited for the running attempt");
+    assert_eq!(receipt["status"], "running");
+    attempt.rollback().await.unwrap();
+
+    let (agent, _) = registry(&pool, "1", Approval::Required, false);
+    let id = Uuid::new_v4();
+    submit(&agent, id).await;
+    sqlx::query("UPDATE agent_actions SET expires_at=NOW()-INTERVAL '1 second' WHERE id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(submit(&agent, id).await["status"], "expired");
+}

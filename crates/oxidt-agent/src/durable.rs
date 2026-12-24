@@ -317,7 +317,7 @@ impl Actions {
 
     /// Agent read path: scope by user AND tenant AND client, even for a guessed UUID.
     pub async fn get(&self, principal: &Principal, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = self.record(id).await?;
+        let row = record(&mut *self.pool.acquire().await?, id).await?;
         if !row.identity().matches(principal)
             || !self
                 .entries
@@ -331,32 +331,11 @@ impl Actions {
 
     /// Host-authenticated reviewer read path. Identity must come from browser auth.
     pub async fn review(&self, reviewer: &Reviewer, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = self.record(id).await?;
+        let row = record(&mut *self.pool.acquire().await?, id).await?;
         if row.user_id != reviewer.user_id || row.tenant_id != reviewer.tenant_id {
             return Err(Error::Unavailable);
         }
         Ok(row)
-    }
-
-    /// One snapshot, so status and result always agree. Uses the database clock,
-    /// like `decide`/`execute`. A final attempt that timed out or crashed never
-    /// reaches `execute`'s failure path, so the queue's status fills in.
-    async fn record(&self, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = sqlx::query(
-            "SELECT a.*, CASE WHEN a.status='pending' AND a.expires_at <= clock_timestamp() THEN 'expired' \
-             WHEN a.status='queued' AND j.status IN ('running','failed') THEN j.status \
-             ELSE a.status END AS effective_status \
-             FROM agent_actions a LEFT JOIN background_jobs j ON j.dedupe_key=$2 WHERE a.id=$1",
-        )
-        .bind(id)
-        .bind(job_key(id))
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Unavailable)?;
-        Ok(RequestRecord {
-            status: row.try_get("effective_status")?,
-            ..RequestRecord::from_row(&row)?
-        })
     }
 
     /// Human decision, outside MCP. Approval + queue insert commit together.
@@ -657,6 +636,28 @@ impl Actions {
     }
 }
 
+/// One snapshot, so status and result always agree. Uses the database clock,
+/// like `decide`/`execute`. A final attempt that timed out or crashed never
+/// reaches `execute`'s failure path, so the queue's status fills in. Takes no
+/// row lock: a running attempt holds it until its handler is done.
+async fn record(connection: &mut PgConnection, id: Uuid) -> Result<RequestRecord, Error> {
+    let row = sqlx::query(
+        "SELECT a.*, CASE WHEN a.status='pending' AND a.expires_at <= clock_timestamp() THEN 'expired' \
+         WHEN a.status='queued' AND j.status IN ('running','failed') THEN j.status \
+         ELSE a.status END AS effective_status \
+         FROM agent_actions a LEFT JOIN background_jobs j ON j.dedupe_key=$2 WHERE a.id=$1",
+    )
+    .bind(id)
+    .bind(job_key(id))
+    .fetch_optional(connection)
+    .await?
+    .ok_or(Error::Unavailable)?;
+    Ok(RequestRecord {
+        status: row.try_get("effective_status")?,
+        ..RequestRecord::from_row(&row)?
+    })
+}
+
 fn job_key(id: Uuid) -> String {
     format!("oxidt-agent:{id}")
 }
@@ -750,10 +751,7 @@ async fn submit(
     let inserted = sqlx::query("INSERT INTO agent_actions (id,user_id,tenant_id,client_id,grant_id,name,definition,arguments,status,reviewed_by,reviewed_at,allowance_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $10::TEXT IS NULL THEN NULL ELSE NOW() END,$11) ON CONFLICT (id) DO NOTHING")
         .bind(id).bind(&principal.user_id).bind(&principal.tenant_id).bind(&principal.client_id).bind(&principal.grant_id).bind(&capability.name).bind(definition).bind(&arguments).bind(status).bind(reviewed_by).bind(allowance_id)
         .execute(&mut *tx).await?.rows_affected();
-    let row: RequestRecord = sqlx::query_as("SELECT * FROM agent_actions WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let row = record(&mut tx, id).await?;
     if !row.identity().matches(&principal) {
         return Err(Error::Unavailable);
     }
