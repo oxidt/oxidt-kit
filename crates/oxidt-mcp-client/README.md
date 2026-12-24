@@ -6,7 +6,8 @@ list its tools, and call one exactly once. Every connection goes through
 
 ```toml
 [dependencies]
-oxidt-mcp-client = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-client-v0.1.0" }
+# No tag yet: pin a commit.
+oxidt-mcp-client = { git = "https://github.com/oxidt/oxidt-kit.git", rev = "…" }
 ```
 
 ```rust,no_run
@@ -56,7 +57,7 @@ it as markup, and never let a model treat it as instructions.
 For a server that wants a real sign-in instead of a pasted token:
 
 ```toml
-oxidt-mcp-client = { git = "…", tag = "oxidt-mcp-client-v0.1.0", features = ["oauth"] }
+oxidt-mcp-client = { git = "…", rev = "…", features = ["oauth"] }
 ```
 
 - `oauth::begin(url, &client)` discovers the server's sign-in, registers the

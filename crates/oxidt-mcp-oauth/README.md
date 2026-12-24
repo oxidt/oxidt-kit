@@ -7,8 +7,12 @@ storage, sessions or consent page.
 
 ```toml
 [dependencies]
-oxidt-mcp-oauth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-oauth-v0.2.0" }
+oxidt-mcp-oauth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-oauth-v0.1.0" }
 ```
+
+This page describes the current source. `oxidt-mcp-oauth-v0.1.0` has no `wag`
+feature, matches a loopback callback with its port, and does not count an empty
+`resource` or `scope` as absent.
 
 No axum, no database, no clock. Every function is pure: requests in, a
 validated value or an `OAuthError` out.

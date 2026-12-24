@@ -10,6 +10,9 @@ redirects by hand.
 oxidt-egress = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-egress-v0.1.1" }
 ```
 
+This page describes the current source. `oxidt-egress-v0.1.1` still lets the
+6to4 relay addresses (`192.88.99.0/24`) through.
+
 Features: `client` (default) adds the pinned reqwest 0.13 client; `tokio` adds
 `guard_host_async`. Without either, the crate is `url` + `thiserror`.
 

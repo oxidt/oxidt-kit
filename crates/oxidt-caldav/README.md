@@ -10,6 +10,10 @@ Every request goes through [`oxidt-egress`](../oxidt-egress).
 oxidt-caldav = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-caldav-v0.3.1" }
 ```
 
+This page describes the current source. `oxidt-caldav-v0.3.1` still lacks the
+clock-change rule and the limits on XML and on nested components, and writes
+control characters into calendar bodies unchanged.
+
 An app that also calls egress directly depends on `oxidt-caldav` only and
 reaches it as `oxidt_caldav::oxidt_egress`. Cargo treats each distinct git
 `tag` as its own source, so pinning `oxidt-egress` with its own tag builds a
