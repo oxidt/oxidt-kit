@@ -93,13 +93,23 @@ async fn tool_span_records_otel_fields_without_arguments() {
 }
 
 #[cfg(feature = "durable")]
-#[tokio::test]
-async fn storage_failures_are_logged_with_their_cause_but_not_returned() {
+#[sqlx::test(migrations = false)]
+async fn storage_failures_are_logged_by_category_without_their_message(pool: sqlx::PgPool) {
     let fields = Fields::default();
     let _guard = tracing_subscriber::registry()
         .with(fields.clone())
         .set_default();
-    let pool = sqlx::PgPool::connect_lazy("postgres://unused:unused@localhost/unused").unwrap();
+    // PostgreSQL quotes the value: invalid input syntax for type integer: "hunter2".
+    let cause = sqlx::query("SELECT $1::TEXT::INT")
+        .bind("hunter2")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(cause.to_string().contains("hunter2"));
+    let error = ToolError::from(oxidt_agent::durable::Error::Storage(cause));
+    assert_eq!(error.code, "storage_unavailable");
+    assert_eq!(error.message, "Action storage is unavailable");
+
     pool.close().await;
     let mut agent = Agent::new();
     let actions = Arc::new(oxidt_agent::durable::Actions::new(pool));
@@ -112,8 +122,13 @@ async fn storage_failures_are_logged_with_their_cause_but_not_returned() {
         .await
         .unwrap_err();
     assert_eq!(error.code, "storage_unavailable");
-    assert_eq!(error.message, "Action storage is unavailable");
+
     let recorded = fields.0.lock().unwrap().clone();
-    let cause = format!("error={}", sqlx::Error::PoolClosed);
-    assert!(recorded.contains(&cause), "{recorded:?}");
+    for expected in ["cause=database", "sqlstate=22P02", "cause=pool"] {
+        assert!(
+            recorded.iter().any(|f| f == expected),
+            "{expected} missing: {recorded:?}"
+        );
+    }
+    assert!(!recorded.iter().any(|f| f.contains("hunter2")));
 }

@@ -187,10 +187,25 @@ pub enum Error {
 
 impl Error {
     /// The caller only learns that storage failed; the cause is for the host's log.
+    /// Never the message: PostgreSQL and the host's resolver may quote stored data.
     fn log_cause(&self) {
-        if let Self::Storage(error) = self {
-            tracing::error!(%error, "Agent action storage failed");
-        }
+        let Self::Storage(error) = self else { return };
+        let cause = match error {
+            sqlx::Error::Database(_) => "database",
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) => "connection",
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => "pool",
+            sqlx::Error::RowNotFound => "row_not_found",
+            sqlx::Error::Encode(_) | sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => {
+                "encoding"
+            }
+            _ => "other",
+        };
+        let sqlstate = error.as_database_error().and_then(|error| error.code());
+        tracing::error!(
+            cause,
+            sqlstate = sqlstate.as_deref(),
+            "Agent action storage failed"
+        );
     }
 }
 
