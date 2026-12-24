@@ -66,6 +66,15 @@ fn zoned(local: NaiveDateTime, tzid: &str) -> Option<DateTime<Utc>> {
     Some(local.checked_sub_offset(offset.fix())?.and_utc())
 }
 
+/// Text as iCalendar may hold it. A line break is `\n`, which the writer
+/// escapes; the `\r` of a web form's `\r\n` and other control characters are
+/// not allowed in a value (RFC 5545 §3.3.11) and would go out raw.
+fn text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
+}
+
 /// A calendar holding one VTODO. `priority` is iCalendar's 1 (highest) to 9
 /// (lowest).
 pub fn todo(
@@ -127,11 +136,11 @@ pub struct TodoBody<'a> {
 /// A calendar holding the VTODO `body` describes.
 pub fn todo_body(body: &TodoBody) -> String {
     let mut todo = Todo::new();
-    todo.uid(body.uid)
-        .summary(body.summary)
+    todo.uid(&text(body.uid))
+        .summary(&text(body.summary))
         .timestamp(body.stamped);
     if let Some(description) = body.description {
-        todo.description(description);
+        todo.description(&text(description));
     }
     if let Some(due) = body.due {
         todo.due(due);
@@ -149,7 +158,7 @@ pub fn todo_body(body: &TodoBody) -> String {
 }
 
 /// Everything [`event_body`] writes. `rrule` is written as given
-/// (`FREQ=WEEKLY;BYDAY=MO`).
+/// (`FREQ=WEEKLY;BYDAY=MO`), minus line breaks and other control characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventBody<'a> {
     pub uid: &'a str,
@@ -171,19 +180,20 @@ pub fn event_body(body: &EventBody) -> String {
     });
     let mut event = icalendar::Event::new();
     event
-        .uid(body.uid)
-        .summary(body.summary)
+        .uid(&text(body.uid))
+        .summary(&text(body.summary))
         .timestamp(body.stamped)
         .starts(body.start)
         .ends(end);
     if let Some(description) = body.description {
-        event.description(description);
+        event.description(&text(description));
     }
     if let Some(location) = body.location {
-        event.location(location);
+        event.location(&text(location));
     }
     if let Some(rrule) = body.rrule {
-        event.add_property("RRULE", rrule);
+        // Written unescaped, so a line break in it would start a property.
+        event.add_property("RRULE", rrule.replace(char::is_control, ""));
     }
     Calendar::new().push(event.done()).done().to_string()
 }
@@ -456,6 +466,29 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
                 "{local} {tzid}"
             );
         }
+    }
+
+    #[test]
+    fn a_web_forms_line_breaks_and_control_characters_never_go_out_raw() {
+        let ics = event_body(&EventBody {
+            uid: UID,
+            summary: "Call\rATTENDEE:mailto:x@example.com",
+            description: Some("first\r\nsecond\u{0}\tthird"),
+            start: When::Time("2026-09-18T07:00:00Z".parse().unwrap()),
+            end: None,
+            location: None,
+            rrule: Some("FREQ=DAILY\r\nATTENDEE:mailto:x@example.com"),
+            stamped: stamped(),
+        });
+        assert!(
+            ics.contains("DESCRIPTION:first\\nsecond\tthird\r\n"),
+            "{ics}"
+        );
+        assert!(
+            !ics.replace("\r\n", "").contains(['\r', '\n', '\0']),
+            "{ics}"
+        );
+        assert!(!ics.contains("\nATTENDEE"), "{ics}");
     }
 
     #[test]
