@@ -55,6 +55,13 @@ const DEFERRED_NEW_USER_KEY: &str = "ferriskey.deferred_new_user";
 // whichever is live.
 pub(super) const PASSWORD_ATTEMPTS_KEY: &str = "password.attempts";
 pub(super) const MAX_PASSWORD_ATTEMPTS: u32 = 5;
+/// When the first of those attempts was made (unix seconds). They count for
+/// [`PASSWORD_ATTEMPTS_WINDOW_SECONDS`]: the session outlives that by weeks,
+/// and nothing else gives a person back the attempts their typos used up.
+const PASSWORD_ATTEMPTS_SINCE_KEY: &str = "password.attempts_since";
+const PASSWORD_ATTEMPTS_WINDOW_SECONDS: i64 = 15 * 60;
+pub(super) const TOO_MANY_PASSWORD_ATTEMPTS: &str =
+    "Too many failed password attempts for this account. Please try again later.";
 
 // ── Request / Response types ────────────────────────────────────────
 
@@ -179,6 +186,35 @@ async fn service_token(fk: &FkConfig<'_>) -> AuthResult<String> {
 pub(super) async fn reset_pending_login_state(session: &tower_sessions::Session) {
     clear_otp_state(session).await;
     let _ = session.remove::<bool>(DEFERRED_NEW_USER_KEY).await;
+}
+
+/// Count a password attempt before it is made, under the session lock, so
+/// parallel submissions each consume a slot instead of all reading the same
+/// count. `false` when this session has none left in the current window.
+pub(super) async fn reserve_password_attempt(
+    session: &tower_sessions::Session,
+) -> AuthResult<bool> {
+    let _guard = lock_session(session).await;
+    let now = chrono::Utc::now().timestamp();
+    let running = session
+        .get::<i64>(PASSWORD_ATTEMPTS_SINCE_KEY)
+        .await?
+        .is_some_and(|since| now - since < PASSWORD_ATTEMPTS_WINDOW_SECONDS);
+    let attempts = if running {
+        session
+            .get::<u32>(PASSWORD_ATTEMPTS_KEY)
+            .await?
+            .unwrap_or(0)
+    } else {
+        session.insert(PASSWORD_ATTEMPTS_SINCE_KEY, now).await?;
+        0
+    };
+    if attempts >= MAX_PASSWORD_ATTEMPTS {
+        return Ok(false);
+    }
+    session.insert(PASSWORD_ATTEMPTS_KEY, attempts + 1).await?;
+    persist_now(session).await?;
+    Ok(true)
 }
 
 // ── Flow plumbing ────────────────────────────────────────────────────
@@ -560,28 +596,15 @@ pub async fn verify_password_handler(
         return Err(AuthError::BadRequest("Password is required".to_string()));
     }
 
-    // The attempt is counted before it is made, under the session lock, so
-    // parallel submissions each consume a slot instead of all reading the same
-    // count. A non-failed outcome below hands the slot back.
-    {
-        let _guard = lock_session(&session).await;
-        let attempts = session
-            .get::<u32>(PASSWORD_ATTEMPTS_KEY)
-            .await?
-            .unwrap_or(0);
-        if attempts >= MAX_PASSWORD_ATTEMPTS {
-            return Ok(Json(VerifyResponse {
-                success: false,
-                redirect_url: None,
-                needs_tos_acceptance: None,
-                error: Some(
-                    "Too many failed password attempts. Please start a new login.".to_string(),
-                ),
-                retry_after_seconds: None,
-            }));
-        }
-        session.insert(PASSWORD_ATTEMPTS_KEY, attempts + 1).await?;
-        persist_now(&session).await?;
+    // A non-failed outcome below hands the slot back.
+    if !reserve_password_attempt(&session).await? {
+        return Ok(Json(VerifyResponse {
+            success: false,
+            redirect_url: None,
+            needs_tos_acceptance: None,
+            error: Some(TOO_MANY_PASSWORD_ATTEMPTS.to_string()),
+            retry_after_seconds: None,
+        }));
     }
 
     let flow = load_flow(&session).await?;

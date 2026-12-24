@@ -32,10 +32,11 @@ use crate::error::{AuthError, AuthResult};
 use crate::handlers::otp::{
     CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_LAST_SENT_AT_KEY, CUSTOM_OTP_PURPOSE_KEY,
     CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT, RESEND_COOLDOWN_SECONDS, captcha_cfg,
-    clear_otp_state, generate_and_send_otp, lock_session, persist_now, verify_captcha_token,
-    verify_otp_guarded,
+    clear_otp_state, generate_and_send_otp, verify_captcha_token, verify_otp_guarded,
 };
-use crate::handlers::session_auth::{MAX_PASSWORD_ATTEMPTS, PASSWORD_ATTEMPTS_KEY};
+use crate::handlers::session_auth::{
+    PASSWORD_ATTEMPTS_KEY, TOO_MANY_PASSWORD_ATTEMPTS, reserve_password_attempt,
+};
 use crate::handlers::shared::{self, determine_post_login_redirect, registration_allowed};
 use crate::session::LoggedInData;
 use crate::state::AuthState;
@@ -834,31 +835,18 @@ pub async fn verify_password_handler(
         return Err(AuthError::BadRequest("Password is required".to_string()));
     }
 
-    // Counted before the attempt is made and under the session lock, so
-    // parallel submissions each consume a slot instead of all reading the same
-    // count — the guard the OTP attempt cap uses, and the same counter the
-    // FerrisKey password step keeps.
-    {
-        let _guard = lock_session(&session).await;
-        let attempts = session
-            .get::<u32>(PASSWORD_ATTEMPTS_KEY)
-            .await?
-            .unwrap_or(0);
-        if attempts >= MAX_PASSWORD_ATTEMPTS {
-            return Err(AuthError::Unauthorized(
-                "Too many failed password attempts. Please start a new login.".to_string(),
-            ));
-        }
-        session.insert(PASSWORD_ATTEMPTS_KEY, attempts + 1).await?;
-        persist_now(&session).await?;
+    // The same counter the FerrisKey password step keeps.
+    if !reserve_password_attempt(&session).await? {
+        return Err(AuthError::Unauthorized(
+            TOO_MANY_PASSWORD_ATTEMPTS.to_string(),
+        ));
     }
 
     // The same cap per account, so a fresh cookie does not buy fresh guesses.
     if !PASSWORD_FAILURES.reserve(&email) {
         warn!("Password attempts for '{email}' locked out");
         return Err(AuthError::Unauthorized(
-            "Too many failed password attempts for this account. Please try again later."
-                .to_string(),
+            TOO_MANY_PASSWORD_ATTEMPTS.to_string(),
         ));
     }
 
@@ -1525,6 +1513,41 @@ mod tests {
             let result = try_password(&store, "cleared@example.com", "wrong").await;
             assert!(!is_locked_out(&result) && result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_out_of_password_attempts_gets_them_back() {
+        use crate::handlers::session_auth::MAX_PASSWORD_ATTEMPTS;
+        let email = "typo@example.com";
+        let store = Arc::new(OneUserStore {
+            password: Some((email.to_string(), "hunter2".to_string())),
+            ..Default::default()
+        });
+        let session = session();
+        let attempt = |password: &str| {
+            verify_password_handler(
+                Extension(state_without_email(store.clone())),
+                Extension(closed_registration()),
+                session.clone(),
+                Json(VerifyPasswordRequest {
+                    email: email.to_string(),
+                    password: password.to_string(),
+                }),
+            )
+        };
+
+        for _ in 0..MAX_PASSWORD_ATTEMPTS {
+            assert!(attempt("wrong").await.is_err());
+        }
+        assert!(attempt("hunter2").await.is_err(), "the session cap holds");
+
+        // The first of them was a quarter of an hour ago.
+        let since = chrono::Utc::now().timestamp() - 15 * 60;
+        session
+            .insert("password.attempts_since", since)
+            .await
+            .unwrap();
+        assert!(attempt("hunter2").await.unwrap().0.success);
     }
 
     #[tokio::test]
