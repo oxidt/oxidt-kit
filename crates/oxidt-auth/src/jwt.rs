@@ -106,9 +106,12 @@ const LOGOUT_TOKEN_MAX_AGE_SECONDS: u64 = 300;
 /// anyone, unthrottled, and must not turn into a way to hammer the issuer.
 const LOGOUT_JWKS_REFRESH_FLOOR: Duration = Duration::from_secs(30);
 
-/// The same after a failed fetch, short enough that the logouts an issuer
-/// sends again once it recovers go through.
-pub(crate) const LOGOUT_JWKS_RETRY_FLOOR: Duration = Duration::from_secs(5);
+/// The same after a failed fetch, and its one retry. Short, because an issuer
+/// may send a logout only once: a refused one leaves that session signed in.
+pub(crate) const LOGOUT_JWKS_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
+/// Pause before the retry of a failed fetch.
+const LOGOUT_JWKS_RETRY_PAUSE: Duration = Duration::from_millis(250);
 
 /// Claims of a validated back-channel logout token.
 #[derive(Debug)]
@@ -400,7 +403,11 @@ impl JwksCache {
             if last_failure.is_some_and(|at| at.elapsed() < LOGOUT_JWKS_RETRY_FLOOR) {
                 return Err(JwtError::JwksFetchFailed);
             }
-            let fetched = self.refresh_jwks(jwks_url).await;
+            let mut fetched = self.refresh_jwks(jwks_url).await;
+            if fetched.is_err() {
+                tokio::time::sleep(LOGOUT_JWKS_RETRY_PAUSE).await;
+                fetched = self.refresh_jwks(jwks_url).await;
+            }
             *last_failure = fetched.is_err().then(Instant::now);
             fetched?;
         } else {
