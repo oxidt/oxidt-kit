@@ -4,7 +4,7 @@
 //! `stamped` becomes `DTSTAMP`. It is a parameter instead of a read of the
 //! clock, so a body depends only on its inputs.
 
-use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use icalendar::{
     Calendar, CalendarDateTime, Component, DatePerhapsTime, EventLike, Todo, TodoStatus, parser,
 };
@@ -42,17 +42,28 @@ impl When {
     fn read(stored: DatePerhapsTime) -> Option<Self> {
         Some(match stored {
             DatePerhapsTime::Date(date) => When::Date(date),
-            DatePerhapsTime::DateTime(time) => {
-                When::Time(time.try_into_utc().unwrap_or(match time {
-                    CalendarDateTime::Floating(naive)
-                    | CalendarDateTime::WithTimezone {
-                        date_time: naive, ..
-                    } => naive.and_utc(),
-                    CalendarDateTime::Utc(utc) => utc,
-                }))
-            }
+            DatePerhapsTime::DateTime(time) => When::Time(match time {
+                CalendarDateTime::Utc(utc) => utc,
+                CalendarDateTime::Floating(naive) => naive.and_utc(),
+                CalendarDateTime::WithTimezone { date_time, tzid } => {
+                    zoned(date_time, &tzid).unwrap_or(date_time.and_utc())
+                }
+            }),
         })
     }
+}
+
+/// `local` in the IANA zone `tzid`, by the rules of RFC 5545 §3.3.5 where the
+/// clocks change: a time that occurs twice is the first of the two, and one
+/// that is skipped is read with the offset from before the gap.
+fn zoned(local: NaiveDateTime, tzid: &str) -> Option<DateTime<Utc>> {
+    let tz: chrono_tz::Tz = tzid.parse().ok()?;
+    if let Some(time) = tz.from_local_datetime(&local).earliest() {
+        return Some(time.to_utc());
+    }
+    let day_before = local.checked_sub_signed(Duration::days(1))?;
+    let offset = tz.offset_from_local_datetime(&day_before).earliest()?;
+    Some(local.checked_sub_offset(offset.fix())?.and_utc())
 }
 
 /// A calendar holding one VTODO. `priority` is iCalendar's 1 (highest) to 9
@@ -409,6 +420,42 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         assert!(!tasks[0].completed);
 
         assert!(todos("not a calendar").is_empty());
+    }
+
+    fn start_in(tzid: &str, local: &str) -> When {
+        events(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID={tzid}:{local}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))[0]
+            .start
+    }
+
+    #[test]
+    fn times_around_a_clock_change_follow_rfc_5545() {
+        for (tzid, local, utc) in [
+            // Skipped: read with the offset from before the gap.
+            ("Europe/Berlin", "20260329T023000", "2026-03-29T01:30:00Z"),
+            (
+                "America/New_York",
+                "20260308T023000",
+                "2026-03-08T07:30:00Z",
+            ),
+            // Twice: the first, still in summer time.
+            ("Europe/Berlin", "20261025T023000", "2026-10-25T00:30:00Z"),
+            (
+                "America/New_York",
+                "20261101T013000",
+                "2026-11-01T05:30:00Z",
+            ),
+            // No such zone: taken as UTC.
+            ("Nowhere/Land", "20261025T023000", "2026-10-25T02:30:00Z"),
+        ] {
+            assert_eq!(
+                start_in(tzid, local),
+                When::Time(utc.parse().unwrap()),
+                "{local} {tzid}"
+            );
+        }
     }
 
     #[test]

@@ -3232,6 +3232,7 @@ name = "oxidt-caldav"
 version = "0.3.1"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "ephyra",
  "icalendar",
  "oxidt-egress",
