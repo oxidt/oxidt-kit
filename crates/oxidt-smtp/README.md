@@ -1,6 +1,6 @@
 # oxidt-smtp
 
-SMTP email transport over [lettre]. Pooled sync and async clients with retry,
+SMTP email transport over [lettre]. Sync and async clients with retry,
 backoff and timeouts, plus a one-shot sender for per-tenant relay credentials.
 
 ```toml
@@ -13,9 +13,9 @@ it can be persisted in per-tenant settings.
 
 ## Two ways to send
 
-**The app's own sender** — build once, share it. The transport pools
-connections and retries transient failures up to 3 attempts, backing off 1s then
-2s. A timeout is not retried: the relay may have taken the message already.
+**The app's own sender** — build once, share it. The client retries
+transient failures up to 3 attempts, backing off 1s then 2s. A timeout is not
+retried: the relay may have taken the message already.
 
 ```rust
 use oxidt_smtp::{AsyncSmtpClient, AsyncSmtpClientImpl, Email, SmtpConfig, SmtpSecurity};
@@ -45,8 +45,11 @@ return `Result<Self>` — a hostname the relay builder can't use fails at
 construction, not on the first send.
 
 **A relay you were handed at request time** — `send_email_with(&config, email)`
-builds a fresh transport, makes one bounded attempt, and does not retry. That is
-deliberate: one customer's hung relay must not stall a shared queue.
+makes one bounded attempt and does not retry. That is deliberate: one customer's
+hung relay must not stall a shared queue.
+
+Every message gets a connection of its own. On a reused one, the reply that a
+timeout or a cancelled send left unread would be taken for the next message's.
 
 ## Transport security
 

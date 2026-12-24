@@ -3,10 +3,12 @@
 //! Two ways to send:
 //!
 //! - [`SmtpClientImpl`] / [`AsyncSmtpClientImpl`] — build once from one
-//!   [`SmtpConfig`], pool connections, retry transient failures with backoff.
+//!   [`SmtpConfig`], retry transient failures with backoff.
 //!   Use these for the app's own sender.
 //! - [`send_email_with`] — one config per message (per-tenant custom senders),
-//!   fresh transport, single bounded attempt, no retry.
+//!   single bounded attempt, no retry.
+//!
+//! Every message gets a connection of its own.
 //!
 //! [lettre]: https://docs.rs/lettre
 

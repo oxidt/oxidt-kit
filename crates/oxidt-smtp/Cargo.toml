@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SMTP email transport via Lettre — pooled sync/async clients with retry, timeouts, and bulk-sender headers"
+description = "SMTP email transport via Lettre — sync/async clients with retry, timeouts, and bulk-sender headers"
 
 [features]
 default = []
@@ -15,7 +15,6 @@ serde = ["dep:serde"]
 [dependencies]
 lettre = { version = "0.11", default-features = false, features = [
     "builder",
-    "pool",
     "smtp-transport",
     "tokio1",
     "tokio1-rustls-tls",
