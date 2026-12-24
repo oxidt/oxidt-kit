@@ -6,8 +6,13 @@
 
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use icalendar::{
-    Calendar, CalendarDateTime, Component, DatePerhapsTime, EventLike, Todo, TodoStatus,
+    Calendar, CalendarDateTime, Component, DatePerhapsTime, EventLike, Todo, TodoStatus, parser,
 };
+
+/// How deep components may nest. Real calendars reach three (a calendar, its
+/// timezone, a standard-time rule); the parser recurses, so a body that never
+/// stops nesting would overflow the stack and abort the process.
+const MAX_DEPTH: usize = 16;
 
 /// A point in time as calendars see it: a whole day, or an instant.
 ///
@@ -198,10 +203,45 @@ pub struct ReadEvent {
     pub rrule: Option<String>,
 }
 
+/// The calendar in `ics`, or `None` when it can't be read.
+fn parse(ics: &str) -> Option<Calendar> {
+    // One kind of line ending: the parser looks for `\r\n` first, and in a
+    // text without any it searches to the end for every single line.
+    let lines = ics.replace("\r\n", "\n").replace('\n', "\r\n");
+    let unfolded = parser::unfold(&lines);
+    if too_deep(&unfolded) {
+        return None;
+    }
+    parser::read_calendar(&unfolded).ok().map(Calendar::from)
+}
+
+/// Whether components in the unfolded `ics` nest past [`MAX_DEPTH`]. An `END`
+/// that doesn't close the innermost component is not counted as closing one.
+fn too_deep(ics: &str) -> bool {
+    fn after<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+        let (start, name) = line.split_at_checked(keyword.len())?;
+        start
+            .eq_ignore_ascii_case(keyword)
+            .then_some(name.trim_end())
+    }
+    let mut open = Vec::new();
+    for line in ics.lines() {
+        if let Some(name) = after(line, "BEGIN:") {
+            open.push(name);
+            if open.len() > MAX_DEPTH {
+                return true;
+            }
+        } else if after(line, "END:").is_some_and(|name| open.last() == Some(&name)) {
+            open.pop();
+        }
+    }
+    false
+}
+
 /// The VTODOs in an iCalendar text. Entries without a `UID` are skipped; an
 /// unreadable text yields none.
 pub fn todos(ics: &str) -> Vec<ReadTodo> {
-    let Ok(calendar) = ics.parse::<Calendar>() else {
+    let Some(calendar) = parse(ics) else {
         return Vec::new();
     };
     calendar
@@ -226,7 +266,7 @@ pub fn todos(ics: &str) -> Vec<ReadTodo> {
 /// are skipped; an unreadable text yields none. A recurring series comes back
 /// as its master and any overridden instances, each once.
 pub fn events(ics: &str) -> Vec<ReadEvent> {
-    let Ok(calendar) = ics.parse::<Calendar>() else {
+    let Some(calendar) = parse(ics) else {
         return Vec::new();
     };
     calendar
@@ -369,5 +409,41 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         assert!(!tasks[0].completed);
 
         assert!(todos("not a calendar").is_empty());
+    }
+
+    #[test]
+    fn endless_nesting_is_unreadable_instead_of_a_stack_overflow() {
+        let nested = |begin: &str, depth: usize| {
+            let (open, close) = (begin.repeat(depth), "END:A\r\n".repeat(depth));
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261003T100000Z\r\n\
+                 {open}{close}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        assert_eq!(events(&nested("BEGIN:A\r\n", 3)).len(), 1);
+        for begin in [
+            "BEGIN:A\r\n",
+            "begin:A\r\n",
+            // Folded, and with a decoy `END` a mixed line ending could hide.
+            "BE\r\n GIN:A\r\n",
+            "BE\n\n  GIN:A\r\n",
+            "BEGIN:A\nX:a\nEND:A\n\r\n",
+        ] {
+            assert!(events(&nested(begin, 50_000)).is_empty(), "{begin:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_calendar_with_bare_line_feeds_is_read_in_linear_time() {
+        // What an XML parser leaves of `\r\n`. Minutes, when every line
+        // searches the rest of the text.
+        let ics = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nDTSTART:20261003T100000Z\n{}\
+             END:VEVENT\nEND:VCALENDAR\n",
+            "X-A:b\n".repeat(100_000)
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(events(&ics).len(), 1);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }
