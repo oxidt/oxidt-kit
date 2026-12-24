@@ -144,7 +144,9 @@ impl S3Client {
     }
 
     /// Size, content type and ETag without the body. [`Error::NotFound`] if
-    /// the object does not exist.
+    /// the object does not exist, and also if the bucket does not: the answer
+    /// to a `HEAD` has no body to tell them apart.
+    /// [`verify_connection`](Self::verify_connection) finds a missing bucket.
     pub async fn head(&self, key: &str) -> Result<ObjectMeta> {
         let url = self.object_url(key)?;
         let resp = self
@@ -166,9 +168,10 @@ impl S3Client {
         })
     }
 
-    /// `Ok(false)` only for a definite 404. Any other failure is an error,
-    /// never a silent "no" — a guard that must not overwrite existing data
-    /// can rely on it.
+    /// `Ok(false)` only for a definite 404, be it for the object or its bucket
+    /// (see [`head`](Self::head)). Any other failure is an error, never a
+    /// silent "no" — a guard that must not overwrite existing data can rely on
+    /// it.
     pub async fn exists(&self, key: &str) -> Result<bool> {
         match self.head(key).await {
             Ok(_) => Ok(true),
