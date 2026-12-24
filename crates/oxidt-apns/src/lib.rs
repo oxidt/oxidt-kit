@@ -124,7 +124,7 @@ impl Apns {
         let mut request = self
             .http
             .post(format!("{}/3/device/{token}", self.base))
-            .bearer_auth(jwt)
+            .bearer_auth(&jwt)
             .header("apns-topic", &self.topic)
             .header("apns-push-type", kind)
             .header("apns-priority", priority.to_string())
@@ -148,7 +148,11 @@ impl Apns {
             return Answer::Gone;
         }
         if reason == "ExpiredProviderToken" {
-            *self.jwt.lock().unwrap() = None;
+            // Only the one it refused: another push may have renewed it since.
+            let mut cached = self.jwt.lock().unwrap();
+            if cached.as_ref().is_some_and(|(current, _)| *current == jwt) {
+                *cached = None;
+            }
         }
         tracing::warn!("push failed: APNs answered {status} {reason}");
         Answer::Failed

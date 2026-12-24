@@ -106,3 +106,50 @@ async fn a_redirect_is_not_followed() {
     assert_eq!(apns.alert(MOVED, "Laundry", None).await, Answer::Failed);
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+/// Pushes that ran into an expired provider token at once must not each throw
+/// away the one signed since: Apple refuses a token renewed too often.
+#[tokio::test]
+async fn an_expired_provider_token_is_renewed_once() {
+    // The first two pushes wait for each other, so both carry the first token.
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let late = Arc::new(tokio::sync::Notify::new());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (record, release) = (seen.clone(), late.clone());
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let (both, release, record) = (both.clone(), release.clone(), record.clone());
+        async move {
+            let jwt = headers["authorization"].to_str().unwrap().to_owned();
+            let first = {
+                let mut seen = record.lock().unwrap();
+                seen.push(jwt);
+                seen.len() <= 2
+            };
+            if !first {
+                return StatusCode::OK.into_response();
+            }
+            both.wait().await;
+            if uri.path().ends_with(GONE) {
+                release.notified().await;
+            }
+            let expired = json!({"reason": "ExpiredProviderToken"});
+            (StatusCode::FORBIDDEN, Json(expired)).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let apns = Apns::new(&base, TEST_KEY, "KEY123", "TEAM123", "app.example.ios").unwrap();
+
+    let renewed = async {
+        assert_eq!(apns.wake(PHONE).await, Answer::Failed);
+        assert_eq!(apns.wake(PHONE).await, Answer::Sent);
+        late.notify_one();
+    };
+    let (_, slow) = tokio::join!(renewed, apns.wake(GONE));
+    assert_eq!(slow, Answer::Failed);
+    assert_eq!(apns.wake(PHONE).await, Answer::Sent);
+    let seen = seen.lock().unwrap();
+    assert_ne!(seen[1], seen[2]);
+    assert_eq!(seen[2], seen[3], "renewed again");
+}
