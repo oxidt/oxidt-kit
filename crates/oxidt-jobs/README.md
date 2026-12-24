@@ -34,7 +34,8 @@ impl oxidt_jobs::Handler for Jobs {
         Ok(())
     }
     async fn schedule(&self) -> Result<(), sqlx::Error> {
-        // Recurring work: time-bucketed dedupe_key, so racing replicas insert once.
+        // Recurring work, called every two seconds, also while attempts run:
+        // time-bucketed dedupe_key, so racing replicas insert once.
         Ok(())
     }
 }

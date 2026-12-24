@@ -227,13 +227,15 @@ pub trait Handler: Clone + Send + Sync + 'static {
         ATTEMPT_TIMEOUT
     }
     /// Insert recurring jobs, deduplicated by a time-bucketed `dedupe_key` so
-    /// replicas racing here enqueue once. Called by the first worker each poll.
+    /// replicas racing here enqueue once. Called every two seconds, also while
+    /// attempts run, so a long job cannot make a bucket pass unscheduled.
     fn schedule(&self) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 /// Start `workers` loops (0 makes a web-only node that only enqueues). Start
 /// only in main, not router assembly: HTTP tests must not start workers. Send
-/// `true` on the returned sender to stop, then await the handle.
+/// `true` on the returned sender to stop, then await the handle. Keep the
+/// sender: dropping it stops each worker the next time it finds no due job.
 pub fn spawn<H: Handler>(
     handler: H,
     workers: usize,
@@ -242,9 +244,12 @@ pub fn spawn<H: Handler>(
     tokio::task::JoinHandle<()>,
 ) {
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let loops: Vec<_> = (0..workers)
-        .map(|i| tokio::spawn(work(handler.clone(), stopping.clone(), i == 0)))
+    let mut loops: Vec<_> = (0..workers)
+        .map(|_| tokio::spawn(work(handler.clone(), stopping.clone())))
         .collect();
+    if workers > 0 {
+        loops.push(tokio::spawn(schedule(handler, stopping)));
+    }
     let handle = tokio::spawn(async move {
         for worker in loops {
             let _ = worker.await;
@@ -253,25 +258,26 @@ pub fn spawn<H: Handler>(
     (stop, handle)
 }
 
-/// One worker loop; only the first also schedules recurring work.
-async fn work<H: Handler>(
-    handler: H,
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-    schedules: bool,
-) {
+/// Schedule recurring work, apart from the workers: an attempt may run for hours.
+async fn schedule<H: Handler>(handler: H, mut stopping: tokio::sync::watch::Receiver<bool>) {
+    while !*stopping.borrow() {
+        match AssertUnwindSafe(async { handler.schedule().await })
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "Job scheduler failed"),
+            Err(_) => tracing::error!("Job scheduler panicked"),
+        }
+        tokio::select! { _ = stopping.changed() => break, _ = tokio::time::sleep(IDLE_POLL) => {} }
+    }
+}
+
+/// One worker loop.
+async fn work<H: Handler>(handler: H, mut stopping: tokio::sync::watch::Receiver<bool>) {
     loop {
         if *stopping.borrow() {
             break;
-        }
-        if schedules {
-            match AssertUnwindSafe(async { handler.schedule().await })
-                .catch_unwind()
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::error!(%error, "Job scheduler failed"),
-                Err(_) => tracing::error!("Job scheduler panicked"),
-            }
         }
         match claim(handler.pool()).await {
             Ok(Some(job)) => {
@@ -717,6 +723,36 @@ mod tests {
                 Some(Err(JobFailure::Safe("Job panicked")))
             ));
         }
+    }
+
+    #[derive(Clone)]
+    struct Ticking(PgPool, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Handler for Ticking {
+        fn pool(&self) -> &PgPool {
+            &self.0
+        }
+        async fn execute(&self, _: &Job) -> Result<(), JobFailure> {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        }
+        async fn schedule(&self) -> Result<(), sqlx::Error> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_long_attempt_does_not_hold_up_the_schedule(pool: PgPool) {
+        setup(&pool).await;
+        add(&pool, 0, due(), None).await;
+        let ticks = std::sync::Arc::default();
+        let (stop, handle) = spawn(Ticking(pool.clone(), std::sync::Arc::clone(&ticks)), 1);
+        tokio::time::sleep(IDLE_POLL * 2 + Duration::from_millis(500)).await;
+        assert_eq!(status(&pool).await, "running");
+        assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        stop.send(true).unwrap();
+        handle.await.unwrap();
+        assert_eq!(status(&pool).await, "completed");
     }
 
     #[sqlx::test(migrations = false)]
