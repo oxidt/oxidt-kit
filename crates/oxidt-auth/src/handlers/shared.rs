@@ -142,15 +142,25 @@ pub(super) async fn lookup_or_admit_user(
         return Ok(user);
     }
 
-    // Try to find by email when migrating between identity providers.
-    let user_by_email = auth_state
-        .user_store
-        .get_user_by_email(&info.email)
-        .await
-        .map_err(|e| {
-            warn!("Error fetching user by email: {:?}", e);
-            AuthError::ServerStateError("Failed to fetch user".to_string())
-        })?;
+    // Try to find by email when migrating between identity providers. The
+    // emailed-code login stores addresses in lowercase and stores compare them
+    // exactly, so look for that form first, then for the identity provider's
+    // own spelling, which earlier releases stored.
+    let email = info.email.trim().to_lowercase();
+    let mut user_by_email = None;
+    for spelling in [email.as_str(), info.email.as_str()] {
+        user_by_email = auth_state
+            .user_store
+            .get_user_by_email(spelling)
+            .await
+            .map_err(|e| {
+                warn!("Error fetching user by email: {:?}", e);
+                AuthError::ServerStateError("Failed to fetch user".to_string())
+            })?;
+        if user_by_email.is_some() || email == info.email {
+            break;
+        }
+    }
 
     if let Some(existing_user) = user_by_email {
         // Matching by address hands this login the existing account, so the
@@ -210,7 +220,7 @@ pub(super) async fn lookup_or_admit_user(
         .user_store
         .create_user(NewAuthUser {
             sub: info.sub.clone(),
-            email: info.email.clone(),
+            email: email.clone(),
         })
         .await
         .map_err(|e| {
@@ -223,7 +233,7 @@ pub(super) async fn lookup_or_admit_user(
     // Create a personal organization for the new user
     if let Err(e) = auth_state
         .user_store
-        .create_personal_organization(&user.id, &info.email)
+        .create_personal_organization(&user.id, &email)
         .await
     {
         warn!("Failed to create personal organization: {:?}", e);
@@ -417,8 +427,8 @@ pub(super) mod tests {
                 .clone()
                 .or_else(|| self.by_sub_once.lock().unwrap().take()))
         }
-        async fn get_user_by_email(&self, _email: &str) -> AuthResult<Option<AuthUser>> {
-            Ok(self.by_email.clone())
+        async fn get_user_by_email(&self, email: &str) -> AuthResult<Option<AuthUser>> {
+            Ok(self.by_email.clone().filter(|u| u.email == email))
         }
         #[cfg(feature = "local-login")]
         async fn get_user_by_id(&self, _id: &str) -> AuthResult<Option<AuthUser>> {
@@ -578,6 +588,39 @@ pub(super) mod tests {
         assert!(matches!(result, Err(AuthError::Unauthorized(_))));
         assert!(store.sub_updates.lock().unwrap().is_empty());
         assert!(store.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_idp_address_matches_an_account_whatever_its_case() {
+        // Stores compare exactly, and the emailed-code login stores lowercase.
+        let store = Arc::new(OneUserStore {
+            by_email: Some(victim()),
+            ..Default::default()
+        });
+        let info = AuthUserInfo {
+            email: "Victim@Example.com".to_string(),
+            ..login_as("new-holder", true)
+        };
+        let result = lookup_or_create_user(&state(store.clone()), &info).await;
+        assert!(matches!(result, Err(AuthError::Unauthorized(_))));
+        assert!(store.created.lock().unwrap().is_empty());
+
+        // A row an earlier release stored as the IdP spelled it is still found.
+        let store = Arc::new(OneUserStore {
+            by_email: Some(AuthUser {
+                email: info.email.clone(),
+                ..victim()
+            }),
+            ..Default::default()
+        });
+        let result = lookup_or_create_user(&state(store.clone()), &info).await;
+        assert!(matches!(result, Err(AuthError::Unauthorized(_))));
+
+        let store = Arc::new(OneUserStore::default());
+        lookup_or_create_user(&state(store.clone()), &info)
+            .await
+            .unwrap();
+        assert_eq!(store.created.lock().unwrap()[0].email, "victim@example.com");
     }
 
     #[tokio::test]
