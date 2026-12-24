@@ -132,6 +132,26 @@ async fn a_cut_listing_is_an_error_not_a_short_list() {
     assert!(matches!(client.list("").await, Err(Error::Xml(_))));
 }
 
+/// Consoles make a "folder" by storing an empty object named `app/`.
+#[tokio::test]
+async fn the_prefix_s_own_folder_marker_is_not_a_key() {
+    let (client, seen) = answering(|head| {
+        if head.starts_with("post") {
+            response("200 OK", "<DeleteResult/>")
+        } else {
+            response(
+                "200 OK",
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>app/</Key><Size>0</Size></Contents>\
+                 <Contents><Key>app/a</Key><Size>1</Size></Contents></ListBucketResult>",
+            )
+        }
+    })
+    .await;
+    assert_eq!(client.delete_prefix("").await.unwrap(), 1);
+    assert!(seen.lock().unwrap()[1].contains("<Key>app/a</Key>"));
+}
+
 #[tokio::test]
 async fn a_batch_delete_reports_a_200_that_is_no_result() {
     for body in [
@@ -141,6 +161,32 @@ async fn a_batch_delete_reports_a_200_that_is_no_result() {
         let (client, _) = answering(move |_| response("200 OK", body)).await;
         assert!(client.delete_many(&["a"]).await.is_err(), "{body}");
     }
+}
+
+#[tokio::test]
+async fn a_carriage_return_in_a_key_survives_the_delete_body() {
+    let (client, seen) = answering(|_| response("200 OK", "<DeleteResult/>")).await;
+    client.delete_many(&["a\rb\nc"]).await.unwrap();
+    let request = seen.lock().unwrap()[0].clone();
+    assert!(
+        request.contains("<Key>app/a&#13;b&#10;c</Key>"),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_bucket_is_not_a_missing_object() {
+    let (client, _) = answering(|_| {
+        response(
+            "404 Not Found",
+            "<Error><Code>NoSuchBucket</Code><Message>no such bucket</Message></Error>",
+        )
+    })
+    .await;
+    assert!(matches!(
+        client.get("a").await,
+        Err(Error::Status { status: 404, code: Some(code), .. }) if code == "NoSuchBucket"
+    ));
 }
 
 #[tokio::test]

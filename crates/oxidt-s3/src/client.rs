@@ -263,10 +263,17 @@ impl S3Client {
                 .await?;
             let resp = ensure_success(resp, None).await?;
             let page = xml::parse_list(&resp.text().await?)?;
-            objects.extend(page.objects.into_iter().map(|o| ListedObject {
-                key: self.inner.config.strip_prefix(o.key),
-                ..o
-            }));
+            // The prefix's own folder marker (`app/`, as consoles create it)
+            // strips to nothing: not a key of the app, and no call takes it.
+            objects.extend(
+                page.objects
+                    .into_iter()
+                    .map(|o| ListedObject {
+                        key: self.inner.config.strip_prefix(o.key),
+                        ..o
+                    })
+                    .filter(|o| !o.key.is_empty()),
+            );
             match page.next {
                 Some(next) => token = Some(next),
                 None => return Ok(objects),
@@ -498,7 +505,7 @@ async fn ensure_success(resp: Response, key: Option<&str>) -> Result<Response> {
     let body = resp.text().await.unwrap_or_default();
     let (code, message) = xml::parse_error(&body);
     Err(match (status.as_u16(), key) {
-        (404, Some(key)) => Error::NotFound {
+        (404, Some(key)) if code.as_deref() != Some("NoSuchBucket") => Error::NotFound {
             key: key.to_string(),
         },
         (401 | 403, _) => Error::AccessDenied {

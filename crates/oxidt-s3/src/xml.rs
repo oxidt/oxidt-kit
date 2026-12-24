@@ -87,6 +87,9 @@ pub(crate) fn delete_request(keys: &[String]) -> String {
                 '>' => xml.push_str("&gt;"),
                 '"' => xml.push_str("&quot;"),
                 '\'' => xml.push_str("&apos;"),
+                // A parser reads a literal CR as LF: another key.
+                '\r' => xml.push_str("&#13;"),
+                '\n' => xml.push_str("&#10;"),
                 c => xml.push(c),
             }
         }
