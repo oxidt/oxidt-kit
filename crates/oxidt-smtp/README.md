@@ -73,7 +73,8 @@ Gmail/Yahoo bulk-sender rules. Leave it unset for transactional 1:1 mail.
 
 `Error::is_permanent()` separates a 5xx reply or an invalid recipient address
 (suppress the recipient) from a 4xx or a connection/TLS failure (try again
-later). Every async attempt is bounded
+later). A relay that refuses your credentials (530, 534, 535, 538) or an invalid
+`from` is not permanent: no recipient is at fault. Every async attempt is bounded
 by 20s plus the message's size at 128 KiB/s; the blocking client applies the 20s
 to each read and write.
 

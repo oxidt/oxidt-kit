@@ -18,10 +18,15 @@ pub enum Error {
 impl Error {
     /// Whether this send failure is permanent (a 5xx SMTP reply or an invalid
     /// recipient address) — i.e. retrying won't help and the recipient should be
-    /// suppressed. Transient failures (4xx, connection/TLS) return `false`.
+    /// suppressed. Transient failures (4xx, connection/TLS, timeouts) return
+    /// `false`, and so do the relay refusing our own credentials (530, 534,
+    /// 535, 538) and an invalid sender address: no recipient is at fault there.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Error::SmtpTransportError(e) => e.is_permanent(),
+            Error::SmtpTransportError(e) => {
+                e.is_permanent()
+                    && !matches!(e.status().map(u16::from), Some(530 | 534 | 535 | 538))
+            }
             Error::SmtpAddressError(_) => true,
             _ => false,
         }

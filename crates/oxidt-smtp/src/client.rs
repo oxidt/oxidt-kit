@@ -41,7 +41,12 @@ fn build_message(email: Email, from: &str) -> Result<Message> {
         multipart = multipart.singlepart(attachment);
     }
 
-    let from = from.parse()?;
+    // Not an `AddressError`: that one is permanent, and callers drop the
+    // recipient for it.
+    let from = from.parse().map_err(|e| {
+        let e = format!("invalid sender address {from:?}: {e}");
+        lettre::error::Error::Io(io::Error::new(io::ErrorKind::InvalidInput, e))
+    })?;
     // lettre panics on a display name with a line break followed by text.
     let to = Mailbox::new(
         email.to.name.map(|name| name.replace(['\r', '\n'], " ")),
@@ -531,5 +536,24 @@ mod relay {
         assert!(client.send_email(email()).is_err());
         std::thread::sleep(LATE);
         assert_eq!(seen.lock().unwrap().messages, 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_recipient_is_permanent() {
+        for (answer, permanent) in [
+            ("550 no such user", true),
+            ("530 authentication required", false),
+            ("535 bad credentials", false),
+        ] {
+            let (config, seen) = relay(Some(answer));
+            let err = async_client(config).send_email(email()).await.unwrap_err();
+            assert_eq!(err.is_permanent(), permanent, "{answer}");
+            assert_eq!(seen.lock().unwrap().connections, 1, "{answer} was retried");
+        }
+
+        let (mut config, _) = relay(Some("250 ok"));
+        config.from = "Acme noreply".into();
+        let err = async_client(config).send_email(email()).await.unwrap_err();
+        assert!(!err.is_permanent(), "{err}");
     }
 }
