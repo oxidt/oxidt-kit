@@ -602,6 +602,16 @@ test('a wiki link that runs script reaches the host without an address', async (
     expect(await page.evaluate(() => window.links)).toEqual([link, link]);
 });
 
+test('insert and replace refuse an offset that is no whole number', async ({ page }) => {
+    await page.goto('/');
+    await expect(field(page)).toBeVisible();
+    await write(page, 'Hello');
+    const results = await page.locator('oxidt-markdown-editor').evaluate(({ editor }) => [NaN, 1.5, undefined, '1']
+        .flatMap(at => [editor.insert(at, 'z'), editor.replace(at, 3, 'z'), editor.replace(0, at, 'z')]));
+    expect(results).toEqual(Array(12).fill(false));
+    await expect(source(page)).toHaveValue('Hello');
+});
+
 test('link and image addresses drop their brackets and escapes', async ({ page }) => {
     await page.goto('/?wiki');
     await expect(field(page)).toBeVisible();
