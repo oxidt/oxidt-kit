@@ -895,18 +895,25 @@ mod tests {
         assert!(head.contains("authorization: bearer svc-token\r\n"));
     }
 
-    /// FerrisKey's `/users/{id}`: GET answers `user`, PUT records its body.
+    /// FerrisKey's `/users/{id}`, starting out as `user`: PUT replaces the
+    /// fields of its body, and records that body.
     async fn user_endpoint(user: Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         let puts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = puts.clone();
+        let stored = std::sync::Arc::new(std::sync::Mutex::new(user));
+        let current = stored.clone();
         let router = axum::Router::new().route(
             "/realms/oxidt/users/u-1",
-            axum::routing::get(move || async move { axum::Json(json!({ "data": user })) }).put(
-                move |axum::Json(body): axum::Json<Value>| async move {
-                    recorded.lock().unwrap().push(body);
-                    axum::Json(json!({}))
-                },
-            ),
+            axum::routing::get(move || async move {
+                axum::Json(json!({ "data": *current.lock().unwrap() }))
+            })
+            .put(move |axum::Json(body): axum::Json<Value>| async move {
+                for (field, value) in body.as_object().unwrap() {
+                    stored.lock().unwrap()[field] = value.clone();
+                }
+                recorded.lock().unwrap().push(body);
+                axum::Json(json!({}))
+            }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -927,18 +934,15 @@ mod tests {
         update_display_name(&base, "oxidt", "svc-token", "u-1", "Ann B")
             .await
             .unwrap();
-        let expected = |firstname: &str, lastname: Value, verified: bool| {
+        let expected = |firstname: &str, lastname: Value| {
             json!({
-                "email": "ann@example.com", "email_verified": verified, "enabled": false,
+                "email": "ann@example.com", "email_verified": true, "enabled": false,
                 "firstname": firstname, "lastname": lastname,
             })
         };
         assert_eq!(
             *puts.lock().unwrap(),
-            [
-                expected("Ann", Value::Null, true),
-                expected("Ann B", json!("-"), false),
-            ]
+            [expected("Ann", Value::Null), expected("Ann B", json!("-"))]
         );
     }
 
