@@ -22,7 +22,7 @@ percent-encoding = "2.3"
 reqwest = { version = "0.13.1", default-features = false, features = [
     "rustls",
 ] }
-roxmltree = "0.21"
+roxmltree = "0.21.3"
 secrecy = { workspace = true }
 sha2 = "0.10"
 thiserror = { workspace = true }
