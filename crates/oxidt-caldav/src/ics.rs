@@ -237,8 +237,10 @@ fn parse(ics: &str) -> Option<Calendar> {
     parser::read_calendar(&unfolded).ok().map(Calendar::from)
 }
 
-/// Whether components in the unfolded `ics` nest past [`MAX_DEPTH`]. An `END`
-/// that doesn't close the innermost component is not counted as closing one.
+/// Whether components in the unfolded `ics` nest past [`MAX_DEPTH`], or could
+/// without it showing: a line the parser would read differently from this
+/// count is refused too. An `END` that doesn't close the innermost component
+/// is not counted as closing one.
 fn too_deep(ics: &str) -> bool {
     fn after<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
         let (start, name) = line.split_at_checked(keyword.len())?;
@@ -246,18 +248,57 @@ fn too_deep(ics: &str) -> bool {
             .eq_ignore_ascii_case(keyword)
             .then_some(name.trim_end())
     }
+    // Whatever follows a name on its line, the parser reads as more content.
+    let is_name = |name: &str| {
+        name.chars()
+            .all(|c| c.is_alphanumeric() || ".,/_-".contains(c))
+    };
     let mut open = Vec::new();
     for line in ics.lines() {
         if let Some(name) = after(line, "BEGIN:") {
             open.push(name);
-            if open.len() > MAX_DEPTH {
+            if open.len() > MAX_DEPTH || !is_name(name) {
                 return true;
             }
-        } else if after(line, "END:").is_some_and(|name| open.last() == Some(&name)) {
-            open.pop();
+        } else if let Some(name) = after(line, "END:") {
+            if !is_name(name) {
+                return true;
+            }
+            if open.last() == Some(&name) {
+                open.pop();
+            }
+        } else if runs_on(line) {
+            return true;
         }
     }
     false
+}
+
+/// Whether the parameters of a property don't reach their `:` on its line. The
+/// parser then takes the next line, an `END` perhaps, for part of a parameter.
+fn runs_on(line: &str) -> bool {
+    let Some(at) = line.find([';', ':']) else {
+        return false;
+    };
+    let mut rest = &line[at..];
+    while let Some(parameter) = rest.strip_prefix(';') {
+        let Some(at) = parameter.find(['=', ';', ':']) else {
+            return true;
+        };
+        rest = &parameter[at..];
+        if let Some(value) = rest.strip_prefix('=') {
+            // Quotes count only around the whole value.
+            let end = match value.strip_prefix('"') {
+                Some(quoted) => quoted.find('"').map(|at| at + 2),
+                None => value.find([';', ':']),
+            };
+            let Some(end) = end else {
+                return true;
+            };
+            rest = &value[end..];
+        }
+    }
+    !rest.starts_with(':')
 }
 
 /// The VTODOs in an iCalendar text. Entries without a `UID` are skipped; an
@@ -522,6 +563,57 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         for flat in ["BEGIN:A\nX:a\nEND:A\n\r\n", "BE\n\n  GIN:A\r\n"] {
             let ics = nested("", 0).replace("END:VEVENT", &(flat.repeat(50_000) + "END:VEVENT"));
             assert_eq!(events(&ics).len(), 1, "{flat:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_hidden_from_the_depth_check_is_unreadable() {
+        // Each reads as closed line by line, but the parser takes the `END`
+        // for part of a parameter and nests on.
+        for hidden in [
+            "BEGIN:A\r\nX;P=z\r\nEND:A\r\n",
+            "BEGIN:A\r\nX;P=\"\r\nEND:A\r\n\":v\r\n",
+            "BEGIN:A\r\nX;P=\":\r\nEND:A\r\n\":v\r\n",
+            "BEGIN:A\r\nX;P=\"\"\r\nEND:A\r\n",
+            "BEGIN:A;P=z\r\nEND:A;P=z\r\n",
+            "BEGIN:A\r\nEND:ABEGIN:A;P=z\r\nEND:A\r\n",
+        ] {
+            for ending in ["\r\n", "\n"] {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261003T100000Z\r\n\
+                     {}END:VEVENT\r\nEND:VCALENDAR\r\n",
+                    hidden.repeat(50_000)
+                )
+                .replace("\r\n", ending);
+                assert!(events(&ics).is_empty(), "{hidden:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_event_with_quoted_parameters_and_folds_is_read() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Google Inc//Google Calendar 70.9054//EN\r\n\
+BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:a@google.com\r\nDTSTART;TZID=Europe/Berlin:20260918T090000\r\n\
+ORGANIZER;CN=\"Müller; Anna: Sales, EU\":mailto:anna@example.com\r\n\
+ATTENDEE;CUTYPE=INDIVIDUAL;CN=\"Bob; B\r\n .\";X-EMPTY=\"\";X-NONE=;ROLE=REQ-PARTICIPANT;\r\n RSVP=TRUE:mailto:bob@example.com\r\n\
+X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=5\" Bar:geo:52.5,13.4\r\n\
+X-NO-VALUE\r\n\
+SUMMARY:Review; \"Q3: numbers\r\n\
+DESCRIPTION:a \"stray quote; and a=\"b\\nBEGIN:VEVENT;x=\"y\r\n\
+\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mixed = ics.replacen("\r\n", "\n", 9);
+        for ics in [ics.to_string(), ics.replace("\r\n", "\n"), mixed] {
+            let found = events(&ics);
+            assert_eq!(found.len(), 1, "{ics}");
+            assert_eq!(found[0].summary, "Review; \"Q3: numbers");
+            assert_eq!(
+                found[0].start,
+                When::Time("2026-09-18T07:00:00Z".parse().unwrap())
+            );
         }
     }
 

@@ -77,9 +77,10 @@ the calendar server needs its own `Account` with the folder as `base`.
 **Bodies are capped at 8 MiB.** Each response, error pages included, is read
 in chunks and abandoned past the cap (`Error::TooLarge`). A multistatus with
 more than 64 attributes on an element, 64 namespace prefixes in scope or a
-prefix bound to a name over 1024 bytes is `Error::Xml`,
-and `ics::todos` / `ics::events` read nothing from components nested more than
-16 deep: both exist only to exhaust the parser.
+prefix bound to a name over 1024 bytes is `Error::Xml`: they exist only to
+exhaust the parser. `ics::todos` / `ics::events` read nothing from a text with
+components nested more than 16 deep, or with parameters that don't reach their
+`:` on the same (unfolded) line, which could hide such nesting.
 
 ## API
 
