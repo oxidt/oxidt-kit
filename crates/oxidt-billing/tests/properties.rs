@@ -1,5 +1,5 @@
-//! Properties of entitlements: only an active or trialing subscription on a
-//! known plan unlocks anything, spelled exactly; everyone else gets one seat;
+//! Properties of entitlements: only an active, trialing or cancelling (but
+//! still paid for) subscription on a known plan unlocks anything, spelled exactly; everyone else gets one seat;
 //! and a stored record reads back as it was.
 
 use ephyra::prelude::*;
@@ -48,14 +48,14 @@ fn subscription(g: &mut Source) -> Subscription {
 }
 
 /// "an unpaid or unknown subscription unlocks something" never: access and
-/// seats come from the plan exactly when the status is `active` or
-/// `trialing` and the tier is a plan key, both spelled exactly; any other
+/// seats come from the plan exactly when the status is `active`, `trialing`
+/// or `scheduled_cancel` and the tier is a plan key, both spelled exactly; any other
 /// subscription, or none, gets one seat and no access.
 #[test]
 fn only_a_paying_known_plan_unlocks_anything() {
     let config = Config::default().name("entitlements").tests(5_000);
     check(&config, subscription, |s: Subscription| {
-        let paying = s.status == "active" || s.status == "trialing";
+        let paying = ["active", "trialing", "scheduled_cancel"].contains(&s.status.as_str());
         let plan = match s.tier.as_deref() {
             Some("pro") => Some((Plan::Pro, Some(5))),
             Some("business") => Some((Plan::Business, Some(25))),

@@ -31,9 +31,13 @@ pub struct Subscription {
 
 impl Subscription {
     /// Strict default: no grace period for past_due, unpaid, paused or unknown.
-    /// A cancellation scheduled for period end remains active at the provider.
+    /// A cancellation scheduled for period end stays active: Stripe and Polar
+    /// keep the status `active`, Creem reports `scheduled_cancel` until then.
     pub fn is_active(&self) -> bool {
-        matches!(self.status.as_str(), "active" | "trialing")
+        matches!(
+            self.status.as_str(),
+            "active" | "trialing" | "scheduled_cancel"
+        )
     }
 
     /// Unknown plans never unlock paid functionality.
@@ -118,7 +122,7 @@ mod tests {
             assert!(!sub.grants_access());
             assert_eq!(seat_limit(Some(&sub)), Some(1));
         }
-        for status in ["active", "trialing"] {
+        for status in ["active", "trialing", "scheduled_cancel"] {
             assert!(subscription(status, "pro").grants_access());
             assert_eq!(seat_limit(Some(&subscription(status, "pro"))), Some(5));
             assert_eq!(
