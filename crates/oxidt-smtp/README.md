@@ -14,8 +14,8 @@ it can be persisted in per-tenant settings.
 ## Two ways to send
 
 **The app's own sender** — build once, share it. The client retries
-transient failures up to 3 attempts, backing off 1s then 2s. A timeout is not
-retried: the relay may have taken the message already.
+transient failures up to 3 attempts, backing off 1s then 2s. It does not
+retry a timeout, nor a message the relay may already have taken.
 
 ```rust
 use oxidt_smtp::{AsyncSmtpClient, AsyncSmtpClientImpl, Email, SmtpConfig, SmtpSecurity};
@@ -78,7 +78,13 @@ Gmail/Yahoo bulk-sender rules. Leave it unset for transactional 1:1 mail.
 (suppress the recipient) from a 4xx or a connection/TLS failure (try again
 later). A relay that refuses your credentials (530, 534, 535, 538), your sender
 address or the mail by policy (5.7.x), or an invalid `from`, is not permanent:
-no recipient is at fault. Every async attempt is bounded
+no recipient is at fault.
+
+`Error::is_delivery_unknown()` is true when the relay got the message but its
+answer never came. It may have been delivered: do not send it again
+automatically. The same goes for an async send you cancel.
+
+Every async attempt is bounded
 by 20s plus the message's size at 128 KiB/s; the blocking client applies the 20s
 to each read and write.
 

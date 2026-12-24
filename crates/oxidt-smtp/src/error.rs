@@ -1,4 +1,5 @@
 use std::error::Error as _;
+use std::io;
 
 use lettre::transport::smtp::Error as SmtpError;
 
@@ -32,6 +33,26 @@ impl Error {
             Error::SmtpAddressError(_) => true,
             _ => false,
         }
+    }
+
+    /// Whether the relay may have accepted the message: the connection broke or
+    /// timed out while the message went out or before the relay answered it.
+    /// Sending it again can deliver it twice, so do not retry it automatically.
+    pub fn is_delivery_unknown(&self) -> bool {
+        matches!(self, Error::LettreError(lettre::error::Error::Io(e))
+            if e.get_ref().is_some_and(|e| e.is::<DeliveryUnknown>()))
+    }
+}
+
+/// Why the relay's answer to a complete message is missing.
+#[derive(Debug, thiserror::Error)]
+#[error("the SMTP relay may have accepted the message: {0}")]
+pub(crate) struct DeliveryUnknown(Box<dyn std::error::Error + Send + Sync>);
+
+impl DeliveryUnknown {
+    /// Inside an existing variant: `Error` is not `#[non_exhaustive]`.
+    pub(crate) fn error(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+        lettre::error::Error::Io(io::Error::other(DeliveryUnknown(cause.into()))).into()
     }
 }
 

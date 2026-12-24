@@ -16,7 +16,7 @@ use lettre::transport::smtp::extension::{
 };
 use secrecy::ExposeSecret;
 
-use crate::error::{Error, Result};
+use crate::error::{DeliveryUnknown, Error, Result};
 use crate::types::{Email, SmtpConfig, SmtpSecurity};
 
 const MAX_RETRIES: u32 = 3;
@@ -77,8 +77,8 @@ fn build_message(email: Email, from: &str) -> Result<Message> {
 }
 
 /// Returns true if the error is a transport-level error worth retrying. Not a
-/// timeout: the relay may have taken the message and be slow to say so, and a
-/// second attempt would be a second mail.
+/// timeout: the next attempt would hold the caller just as long. A message the
+/// relay may have taken ([`DeliveryUnknown`]) is no `SmtpTransportError`.
 fn is_retryable(err: &Error) -> bool {
     matches!(err, Error::SmtpTransportError(e) if !e.is_permanent() && !is_timeout(e))
 }
@@ -175,13 +175,24 @@ impl Relay {
     /// relay that goes quiet after it would hold the send forever.
     async fn send(&self, envelope: &Envelope, raw: &[u8]) -> Result<()> {
         let limit = self.timeout + Duration::from_secs_f64(raw.len() as f64 / MIN_SEND_RATE);
-        let sent = tokio::time::timeout(limit, self.transact(envelope, raw)).await;
-        let mut conn = sent.unwrap_or_else(|_| Err(timed_out()))?;
+        let mut sending = false;
+        let sent = tokio::time::timeout(limit, self.transact(envelope, raw, &mut sending)).await;
+        let mut conn = match sent {
+            Ok(sent) => sent?,
+            Err(_) if sending => return Err(DeliveryUnknown::error(timed_out())),
+            Err(_) => return Err(lettre::error::Error::Io(timed_out()).into()),
+        };
         let _ = tokio::time::timeout(QUIT_TIMEOUT, conn.quit()).await;
         Ok(())
     }
 
-    async fn transact(&self, envelope: &Envelope, raw: &[u8]) -> Result<AsyncSmtpConnection> {
+    /// `sending` turns true once the relay may have the message.
+    async fn transact(
+        &self,
+        envelope: &Envelope,
+        raw: &[u8],
+        sending: &mut bool,
+    ) -> Result<AsyncSmtpConnection> {
         let mut conn = self.connect().await.map_err(before_recipient)?;
         let mail = mail_command(envelope, raw, conn.server_info())?;
         conn.command(mail).await.map_err(before_recipient)?;
@@ -189,7 +200,8 @@ impl Relay {
             conn.command(Rcpt::new(to.clone(), vec![])).await?;
         }
         conn.command(Data).await?;
-        conn.message(raw).await?;
+        *sending = true;
+        conn.message(raw).await.map_err(after_message)?;
         Ok(conn)
     }
 
@@ -202,7 +214,7 @@ impl Relay {
             conn.command(Rcpt::new(to.clone(), vec![]))?;
         }
         conn.command(Data)?;
-        conn.message(raw)?;
+        conn.message(raw).map_err(after_message)?;
         let _ = conn.set_timeout(Some(QUIT_TIMEOUT));
         let _ = conn.quit();
         Ok(())
@@ -248,12 +260,20 @@ fn before_recipient(e: SmtpError) -> Error {
     }
 }
 
-fn timed_out() -> Error {
-    let e = io::Error::new(
+/// Without the relay's answer nobody knows whether it took the message.
+fn after_message(e: SmtpError) -> Error {
+    if e.status().is_some() {
+        e.into()
+    } else {
+        DeliveryUnknown::error(e)
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(
         io::ErrorKind::TimedOut,
         "the SMTP relay did not answer in time",
-    );
-    lettre::error::Error::Io(e).into()
+    )
 }
 
 fn log_retry(attempt: u32, backoff: u64) {
@@ -327,6 +347,8 @@ impl SmtpClient for SmtpClientImpl {
 // ============================================================================
 
 pub trait AsyncSmtpClient {
+    /// Dropping the future before it ends leaves open whether the mail was
+    /// sent, as [`Error::is_delivery_unknown`] does.
     fn send_email(&self, email: Email) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -498,15 +520,15 @@ mod relay {
     struct Answers {
         mail: &'static str,
         rcpt: &'static str,
-        /// Comes [`LATE`].
-        first_message: &'static str,
+        /// Comes [`LATE`]. `None`: hangs up instead.
+        first_message: Option<&'static str>,
         next_messages: &'static str,
     }
 
     const HEALTHY: Answers = Answers {
         mail: "250 ok",
         rcpt: "250 ok",
-        first_message: "250 queued",
+        first_message: Some("250 queued"),
         next_messages: "250 queued",
     };
 
@@ -549,8 +571,11 @@ mod relay {
                                     seen.messages == 1
                                 };
                                 if first {
+                                    let Some(receipt) = answers.first_message else {
+                                        return;
+                                    };
                                     std::thread::sleep(LATE);
-                                    answers.first_message
+                                    receipt
                                 } else {
                                     answers.next_messages
                                 }
@@ -584,6 +609,7 @@ mod relay {
         let send = async {
             let err = send_once(&config, email(), LIMIT).await.unwrap_err();
             assert!(!err.is_permanent(), "{err}");
+            assert!(!err.is_delivery_unknown(), "{err}");
             let client = async_client(config);
             assert!(client.send_email(email()).await.is_err());
         };
@@ -599,7 +625,8 @@ mod relay {
     async fn a_late_receipt_is_neither_resent_nor_read_by_the_next_send() {
         let (config, seen) = relay(Some(HEALTHY));
         let client = async_client(config);
-        assert!(client.send_email(email()).await.is_err());
+        let err = client.send_email(email()).await.unwrap_err();
+        assert!(err.is_delivery_unknown(), "{err}");
         assert_eq!(seen.lock().unwrap().messages, 1);
         tokio::time::sleep(LATE).await;
         client.send_email(email()).await.unwrap();
@@ -614,7 +641,8 @@ mod relay {
     fn a_late_receipt_is_not_resent_by_the_blocking_client() {
         let (config, seen) = relay(Some(HEALTHY));
         let client = SmtpClientImpl::with_timeout(config, LIMIT).unwrap();
-        assert!(client.send_email(email()).is_err());
+        let err = client.send_email(email()).unwrap_err();
+        assert!(err.is_delivery_unknown(), "{err}");
         std::thread::sleep(LATE);
         assert_eq!(seen.lock().unwrap().messages, 1);
     }
@@ -636,6 +664,29 @@ mod relay {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(client.send_email(email()).await.is_err());
         assert_eq!(seen.lock().unwrap().connections, 2);
+    }
+
+    /// The relay had the whole message when the connection broke.
+    #[tokio::test]
+    async fn a_lost_receipt_is_not_resent() {
+        let answers = Answers {
+            first_message: None,
+            ..HEALTHY
+        };
+        let (config, seen) = relay(Some(answers));
+        let err = async_client(config).send_email(email()).await.unwrap_err();
+        assert!(err.is_delivery_unknown(), "{err}");
+        assert_eq!(seen.lock().unwrap().messages, 1);
+
+        let (config, seen) = relay(Some(answers));
+        let sent = tokio::task::spawn_blocking(move || {
+            SmtpClientImpl::with_timeout(config, LIMIT)
+                .unwrap()
+                .send_email(email())
+        });
+        let err = sent.await.unwrap().unwrap_err();
+        assert!(err.is_delivery_unknown(), "{err}");
+        assert_eq!(seen.lock().unwrap().messages, 1);
     }
 
     #[tokio::test]
@@ -663,6 +714,7 @@ mod relay {
             let (config, _) = relay(Some(answers));
             let err = send_once(&config, email(), LIMIT).await.unwrap_err();
             assert_eq!(err.is_permanent(), permanent, "{answer}");
+            assert!(!err.is_delivery_unknown(), "{answer}");
 
             let sent = tokio::task::spawn_blocking(move || {
                 SmtpClientImpl::with_timeout(config, LIMIT)
