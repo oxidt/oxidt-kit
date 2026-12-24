@@ -173,7 +173,18 @@ version whenever handler semantics change. Business-specific revision checks
 
 Retain action records for the required idempotency window: deleting a completed
 record removes that protection. The host owns retention of arguments/results,
-and sweeping expired `pending` rows (indexed by `expires_at`).
+and sweeping expired `pending` rows (indexed by `expires_at`). Ended requests have
+`finished_at`, except those whose last attempt crashed or timed out: they stay
+`queued`, so prune `queued` rows by `expires_at`, after which they never run.
+
+Earlier versions left `finished_at` empty on requests a decision ended, so
+pruning by age misses them. Backfill them once:
+
+```sql
+UPDATE agent_actions SET finished_at = COALESCE(reviewed_at, expires_at)
+WHERE finished_at IS NULL AND status IN ('rejected', 'expired', 'invalidated');
+```
+
 This is transactional database execution, not a guarantee of exactly-once
 external delivery. There is no cancellation API or multi-step workflow engine.
 
