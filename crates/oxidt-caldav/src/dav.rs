@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use oxidt_egress::{Timeouts, UrlPolicy, check_url, guard_host_async, pinned_client};
@@ -16,6 +17,13 @@ const TIMEOUTS: Timeouts = Timeouts {
 /// fits thousands of objects in one REPORT while keeping a hostile server
 /// from filling memory.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// The most attributes one XML element may carry, and the most namespace
+/// prefixes one document may declare. Real answers use a handful of each. The
+/// parser's work grows with the square of the first and its memory with the
+/// second times the elements, so without a limit [`MAX_BODY`] bytes can keep
+/// it busy for a minute or fill gigabytes.
+const MAX_ATTRIBUTES: usize = 64;
+const MAX_PREFIXES: usize = 64;
 const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 const APPLE: &str = "http://apple.com/ns/ical/";
@@ -430,8 +438,60 @@ fn text_of(node: roxmltree::Node) -> String {
         .collect()
 }
 
+/// Whether `xml` stays within [`MAX_ATTRIBUTES`] and [`MAX_PREFIXES`]. Reads
+/// tags the way the parser does; where the two could part, the document is
+/// malformed and the parser stops there.
+fn within_limits(xml: &str) -> bool {
+    let mut prefixes = HashSet::new();
+    let mut rest = xml;
+    while let Some((_, markup)) = rest.split_once('<') {
+        rest = markup;
+        // Comments, CDATA and instructions may hold anything up to their end.
+        let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .iter()
+            .find_map(|(open, close)| Some((markup.strip_prefix(open)?, close)));
+        if let Some((inside, close)) = skipped {
+            rest = inside.split_once(close).map_or("", |(_, after)| after);
+            continue;
+        }
+        let (mut quote, mut attributes) = (None, 0);
+        for (at, c) in markup.char_indices() {
+            match (quote, c) {
+                // Never inside a tag, quoted or not: the parser stops here.
+                (_, '<') => return true,
+                (Some(open), _) if open == c => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '=') => {
+                    attributes += 1;
+                    let name = markup[..at]
+                        .trim_end()
+                        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                        .next()
+                        .unwrap_or_default();
+                    if name.starts_with("xmlns:") {
+                        prefixes.insert(name);
+                    }
+                    if attributes > MAX_ATTRIBUTES || prefixes.len() > MAX_PREFIXES {
+                        return false;
+                    }
+                }
+                (None, '>') => {
+                    rest = &markup[at..];
+                    break;
+                }
+                (None, _) => {}
+            }
+        }
+    }
+    true
+}
+
 /// Parse a WebDAV multistatus, reading only properties from 200 propstats.
 fn parse_multistatus(xml: &str) -> Option<Vec<Resource>> {
+    if !within_limits(xml) {
+        return None;
+    }
     let doc = roxmltree::Document::parse(xml).ok()?;
     let responses = doc.descendants().filter(|n| is(n, DAV, "response"));
     Some(
@@ -562,6 +622,47 @@ mod tests {
             multistatus(StatusCode::FORBIDDEN, ""),
             Err(Error::Status { code: 403, .. })
         ));
+    }
+
+    #[test]
+    fn a_hostile_multistatus_is_refused_before_it_exhausts_the_parser() {
+        let many = |n: usize, attribute: &str| -> String {
+            (0..n)
+                .map(|i| attribute.replace('#', &i.to_string()))
+                .collect()
+        };
+        // Elements nested without end: closed properly, so only depth is odd.
+        let deep = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
+        assert_eq!(parse_multistatus(&deep), Some(vec![]));
+
+        for hostile in [
+            format!("<a {}/>", many(65, "a#='' ")),
+            format!("<a {}/>", many(65, "xmlns:n#='u' ")),
+            // Prefixes spread over elements, single and double quotes, `=`
+            // spaced out, and a `>` inside a value.
+            format!("<a>{}</a>", many(65, "<b xmlns:n# = \"u>\"/>")),
+            // Things that look like the start of a value or of a tag's end.
+            format!("<a><!-- ' --><b {}/></a>", many(65, "a#='' ")),
+            format!("<a><!--> <x y=' --><b {}/></a>", many(65, "a#='' ")),
+            format!("<a><![CDATA[<x y=']]><b {}/></a>", many(65, "a#='' ")),
+            format!("<?x y='?><a {}/>", many(65, "a#='' ")),
+        ] {
+            assert!(!within_limits(&hostile), "{hostile}");
+        }
+        // Unfinished tags are the parser's to refuse, and are not rescanned.
+        let started = std::time::Instant::now();
+        assert_eq!(parse_multistatus(&"<a ".repeat(500_000)), None);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+
+        // Text is not markup: an Outlook body declares dozens of prefixes.
+        let html = many(200, "xmlns:n#=\"u\" ");
+        for text in [
+            format!("<a>&lt;html {html}></a>"),
+            format!("<a><![CDATA[<html {html}>]]></a>"),
+            format!("<a {}/>", many(64, "a#='' ")),
+        ] {
+            assert_eq!(parse_multistatus(&text), Some(vec![]), "{text}");
+        }
     }
 
     #[test]
