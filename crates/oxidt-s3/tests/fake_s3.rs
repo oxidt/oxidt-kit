@@ -200,3 +200,29 @@ async fn a_copy_that_fails_after_its_200_is_transient() {
     .await;
     assert!(client.copy("a", "b").await.unwrap_err().is_transient());
 }
+
+/// A caller may delete the source next.
+#[tokio::test]
+async fn a_copy_needs_its_result() {
+    for body in [
+        "",
+        "<CopyObjectResult><ETag>",
+        "<html><p>sign in</p></html>",
+        "<html><p>sign in</html>",
+    ] {
+        let (client, _) = answering(move |_| response("200 OK", body)).await;
+        let copied = client.copy("a", "b").await;
+        assert!(matches!(copied, Err(Error::Xml(_))), "{body}: {copied:?}");
+    }
+    // AWS keeps a long copy's connection open with whitespace.
+    let (client, _) = answering(|_| {
+        response(
+            "200 OK",
+            "  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <ETag>\"abc\"</ETag></CopyObjectResult>",
+        )
+    })
+    .await;
+    client.copy("a", "b").await.unwrap();
+}

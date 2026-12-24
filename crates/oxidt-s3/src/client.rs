@@ -299,16 +299,7 @@ impl S3Client {
         );
         let resp = self.send(Method::PUT, url, headers, Bytes::new()).await?;
         let resp = ensure_success(resp, Some(src_key)).await?;
-        // A copy that fails after the 200 header is sent comes back as an
-        // <Error> body with a 200 status.
-        let body = resp.text().await?;
-        if let (Some(code), message) = xml::parse_error(&body) {
-            return Err(Error::Status {
-                status: 200,
-                code: Some(code),
-                message: message.unwrap_or_default(),
-            });
-        }
+        xml::check_copy(&resp.text().await?)?;
         tracing::debug!(src_key, dst_key, "copied object");
         Ok(())
     }

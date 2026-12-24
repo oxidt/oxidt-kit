@@ -1,5 +1,5 @@
-//! The three XML shapes this crate reads (`Error`, `ListBucketResult`,
-//! `DeleteResult`) and the one it writes (`Delete`).
+//! The four XML shapes this crate reads (`Error`, `ListBucketResult`,
+//! `DeleteResult`, `CopyObjectResult`) and the one it writes (`Delete`).
 
 use roxmltree::{Document, Node};
 
@@ -97,6 +97,26 @@ pub(crate) fn delete_request(keys: &[String]) -> String {
     }
     xml.push_str("</Delete>");
     xml
+}
+
+/// Whether a copy's 200 means success. A copy that fails after that header is
+/// sent comes back as an `<Error>`, and anything but a result is no proof that
+/// the object is there.
+pub(crate) fn check_copy(body: &str) -> Result<()> {
+    // Whitespace may come first: it keeps the connection of a long copy open.
+    let body = body.trim_start();
+    if let (Some(code), message) = parse_error(body) {
+        return Err(Error::Status {
+            status: 200,
+            code: Some(code),
+            message: message.unwrap_or_default(),
+        });
+    }
+    let doc = Document::parse(body).map_err(|e| Error::Xml(e.to_string()))?;
+    match doc.root_element().tag_name().name() {
+        "CopyObjectResult" => Ok(()),
+        name => Err(Error::Xml(format!("expected CopyObjectResult, got {name}"))),
+    }
 }
 
 /// `(key, code)` for every `<Error>` in a `DeleteResult`. In quiet mode that
