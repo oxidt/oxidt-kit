@@ -417,6 +417,54 @@ mod tests {
         );
     }
 
+    /// Notes how long it was told to keep the record.
+    #[derive(Default)]
+    struct KeepUntil(std::sync::Mutex<Option<i64>>);
+
+    impl ReplayGuard for KeepUntil {
+        fn check_and_store(
+            &self,
+            _issuer: &str,
+            _jti: &str,
+            keep_until: i64,
+        ) -> impl Future<Output = Result<bool, oxidt_wag::Error>> + Send {
+            *self.0.lock().unwrap() = Some(keep_until);
+            std::future::ready(Ok(true))
+        }
+    }
+
+    /// A store drops the record at `keep_until`: a grant still accepted then
+    /// could be used twice.
+    #[test]
+    fn a_used_grant_is_remembered_until_it_can_no_longer_be_accepted() {
+        let s = setup();
+        let req = request(s.assertion(None), Some(MCP), None);
+        let guard = KeepUntil::default();
+        let run = |now: i64| {
+            let opts = VerifyOptions {
+                expected_aud: AS.into(),
+                now,
+                leeway: DEFAULT_LEEWAY,
+                max_lifetime: DEFAULT_MAX_LIFETIME,
+            };
+            block_on(exchange(
+                &req,
+                &[MCP],
+                &s.scopes,
+                &s.registrations,
+                &opts,
+                &guard,
+            ))
+        };
+        run(NOW).unwrap();
+        let keep_until = guard.0.lock().unwrap().unwrap();
+        assert!(run(keep_until - 1).is_ok());
+        assert_eq!(
+            run(keep_until).unwrap_err(),
+            Refused::Grant(oxidt_wag::Error::Expired)
+        );
+    }
+
     #[test]
     fn debug_leaves_out_the_assertion() {
         let printed = format!("{:?}", request("a.b.c".into(), Some(MCP), Some("mcp")));
