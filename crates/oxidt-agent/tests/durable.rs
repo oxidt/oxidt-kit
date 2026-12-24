@@ -871,3 +871,44 @@ async fn resubmitting_reports_the_live_status_without_waiting_for_the_attempt(po
         .unwrap();
     assert_eq!(submit(&agent, id).await["status"], "expired");
 }
+
+#[sqlx::test(migrations = false)]
+async fn only_live_requests_have_no_finish_time(pool: PgPool) {
+    setup(&pool).await;
+    let (agent, actions) = registry(&pool, "1", Approval::Required, false);
+    let mut finished = Vec::new();
+    for (approve, granted, expired) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let id = Uuid::new_v4();
+        submit(&agent, id).await;
+        if expired {
+            sqlx::query("UPDATE agent_actions SET expires_at=NOW() WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let resolver = Resolver(AtomicBool::new(granted));
+        let receipt = actions.decide(&reviewer(), id, approve, &resolver).await;
+        let has_finished: bool =
+            sqlx::query_scalar("SELECT finished_at IS NOT NULL FROM agent_actions WHERE id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        finished.push((receipt.unwrap().status, has_finished));
+    }
+    assert_eq!(
+        finished,
+        [
+            ("queued".into(), false),
+            ("rejected".into(), true),
+            ("invalidated".into(), true),
+            ("expired".into(), true),
+        ]
+    );
+}

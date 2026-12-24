@@ -462,7 +462,8 @@ impl Actions {
             _ => None,
         };
         sqlx::query(
-            "UPDATE agent_actions SET status=$2,reviewed_by=$3,reviewed_at=NOW(),allowance_id=$4 WHERE id=$1",
+            "UPDATE agent_actions SET status=$2,reviewed_by=$3,reviewed_at=NOW(),allowance_id=$4, \
+             finished_at=CASE WHEN $2='queued' THEN NULL ELSE NOW() END WHERE id=$1",
         )
         .bind(id)
         .bind(status)
