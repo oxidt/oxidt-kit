@@ -46,14 +46,22 @@ pub enum Error {
 
 impl Error {
     /// Whether retrying the same request later has a reasonable chance of
-    /// succeeding: transport failures, 5xx, 429 (`SlowDown`) and 503.
+    /// succeeding: transport failures, 5xx, 429 (`SlowDown`) and 503, and the
+    /// same trouble reported inside a 200 (`copy`, `delete_many`).
     ///
-    /// The client already retries these up to three times per call, so a
-    /// `true` here means three attempts failed.
+    /// The client already retries all but the last up to three times per
+    /// call, so a `true` here means three attempts failed.
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Transport(_) => true,
-            Error::Status { status, .. } => *status >= 500 || *status == 429,
+            Error::Status { status, code, .. } => {
+                *status >= 500
+                    || *status == 429
+                    || matches!(
+                        code.as_deref(),
+                        Some("InternalError" | "SlowDown" | "ServiceUnavailable")
+                    )
+            }
             _ => false,
         }
     }

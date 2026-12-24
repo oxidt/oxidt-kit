@@ -118,3 +118,39 @@ async fn a_redirect_is_not_followed() {
     assert!(client.verify_connection().await.is_err());
     assert!(client.get("a").await.is_err());
 }
+
+#[tokio::test]
+async fn a_cut_listing_is_an_error_not_a_short_list() {
+    let (client, _) = answering(|_| {
+        response(
+            "200 OK",
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <Contents><Key>app/a</Key><Size>1</Size></Contents></ListBucketResult>",
+        )
+    })
+    .await;
+    assert!(matches!(client.list("").await, Err(Error::Xml(_))));
+}
+
+#[tokio::test]
+async fn a_batch_delete_reports_a_200_that_is_no_result() {
+    for body in [
+        "<Error><Code>InternalError</Code><Message>try again</Message></Error>",
+        "<html><p>sign in</html>",
+    ] {
+        let (client, _) = answering(move |_| response("200 OK", body)).await;
+        assert!(client.delete_many(&["a"]).await.is_err(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_after_its_200_is_transient() {
+    let (client, _) = answering(|_| {
+        response(
+            "200 OK",
+            "<Error><Code>InternalError</Code><Message>try again</Message></Error>",
+        )
+    })
+    .await;
+    assert!(client.copy("a", "b").await.unwrap_err().is_transient());
+}

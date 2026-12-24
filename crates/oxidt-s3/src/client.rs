@@ -214,7 +214,7 @@ impl S3Client {
                 .send(Method::POST, url, headers, Bytes::from(body))
                 .await?;
             let resp = ensure_success(resp, None).await?;
-            let failed = xml::delete_errors(&resp.text().await?);
+            let failed = xml::delete_errors(&resp.text().await?)?;
             if !failed.is_empty() {
                 return Err(Error::DeleteFailed {
                     failed: failed
