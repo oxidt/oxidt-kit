@@ -49,13 +49,14 @@ fn subscription(g: &mut Source) -> Subscription {
 
 /// "an unpaid or unknown subscription unlocks something" never: access and
 /// seats come from the plan exactly when the status is `active`, `trialing`
-/// or `scheduled_cancel` and the tier is a plan key, both spelled exactly; any other
+/// or Creem's `scheduled_cancel` and the tier is a plan key, both spelled exactly; any other
 /// subscription, or none, gets one seat and no access.
 #[test]
 fn only_a_paying_known_plan_unlocks_anything() {
     let config = Config::default().name("entitlements").tests(5_000);
     check(&config, subscription, |s: Subscription| {
-        let paying = ["active", "trialing", "scheduled_cancel"].contains(&s.status.as_str());
+        let paying = ["active", "trialing"].contains(&s.status.as_str())
+            || (s.status == "scheduled_cancel" && s.provider == Provider::Creem);
         let plan = match s.tier.as_deref() {
             Some("pro") => Some((Plan::Pro, Some(5))),
             Some("business") => Some((Plan::Business, Some(25))),
