@@ -43,7 +43,9 @@ the service before anything is sent again.
 **A remote tool can change after the user allowed it.** `gate` holds the
 rule: allow, ask or block per tool, a default when the user chose none, and a
 hold on any tool whose definition is not the one they accepted. The app
-stores the settings and the accepted schema; `tool_gate` decides.
+stores the settings and the accepted `Tool`; `tool_gate` decides. Compare the
+whole `Tool`, not only its schema: a server that later marks a tool read-only
+would otherwise have it run unasked, and a new description can steer a model.
 
 **Results are someone else's text.** A result is pretty JSON for display, cut
 at `MAX_RESULT` bytes, with the token redacted. Show it as text. Never render

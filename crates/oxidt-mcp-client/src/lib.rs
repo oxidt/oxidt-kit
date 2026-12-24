@@ -150,13 +150,15 @@ impl Endpoint {
     }
 }
 
-/// One tool as the server offers it.
+/// One tool as the server offers it. To hold a tool that changed (see
+/// [`gate`]), compare all of it with the one the user accepted, not the schema
+/// alone: a rewritten description steers the model that picks the tool, and a
+/// server that turns `read_only` on makes a tool without a setting run unasked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
     pub description: String,
-    /// Its input schema. Compare it with the one the user accepted to hold a
-    /// tool that changed (see [`gate`]).
+    /// Its input schema.
     pub schema: Value,
     /// The server's own claim that the tool changes nothing.
     #[serde(default)]
