@@ -77,7 +77,8 @@ fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
             .get_all(name)
             .iter()
             .next_back()
-            .and_then(|v| v.to_str().ok())
+            // Not `to_str`: one odd byte from the client would hide our proxy's entry.
+            .map(|v| String::from_utf8_lossy(v.as_bytes()))
     };
 
     // X-Forwarded-For: client, proxy1, proxy2 — the rightmost is what our proxy appended.
@@ -90,7 +91,7 @@ fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
 
     // X-Real-IP: single IP, set (not appended) by the proxy itself.
     if let Some(real_ip) = last_line("x-real-ip")
-        && let Some(ip) = parse_ip(real_ip)
+        && let Some(ip) = parse_ip(&real_ip)
     {
         return Some(ip);
     }
@@ -259,6 +260,18 @@ mod tests {
         assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
         assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
         assert_eq!(key("::ffff:203.0.113.7"), "peer:203.0.113.7");
+    }
+
+    #[test]
+    fn an_odd_byte_from_the_client_does_not_hide_the_proxys_entry() {
+        let mut headers = HeaderMap::new();
+        let value = axum::http::HeaderValue::from_bytes(b"\xff, 198.51.100.9").unwrap();
+        headers.insert("x-forwarded-for", value);
+        headers.insert("forwarded", "for=1.2.3.4".parse().unwrap());
+        assert_eq!(
+            forwarded_client_ip(&headers),
+            Some("198.51.100.9".parse().unwrap())
+        );
     }
 
     #[test]
