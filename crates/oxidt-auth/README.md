@@ -302,7 +302,7 @@ web    = ["auth/web", ...]
 ```
 
 ```rust
-use oxidt_auth::{local_auth_router, AuthConfig, AuthState, OtpGuard};
+use auth::{local_auth_router, AuthConfig, AuthState, OtpGuard};
 
 let config = AuthConfig {
     login_page_url: "/login".into(),
