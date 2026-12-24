@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
 const CLOCK_LEEWAY_SECONDS: u64 = 60;
-const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `localhost` and `*.localhost`: names [`LoopbackPinned`] always resolves to
 /// this machine.
@@ -177,7 +177,10 @@ impl JwksCache {
             expected_issuers,
             expected_audience: client_id.to_string(),
             cache: RwLock::new(None),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(OIDC_HTTP_TIMEOUT)
+                .build()
+                .expect("reqwest::Client builder should not fail with a timeout"),
             oidc_issuer: None,
             discovery: tokio::sync::OnceCell::new(),
         }

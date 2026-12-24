@@ -30,6 +30,8 @@ fn http() -> Client {
     // — worth doing later, but not while the surface is still moving.
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // reqwest has none by default: a hung FerrisKey would hold every login.
+        .timeout(crate::jwt::OIDC_HTTP_TIMEOUT)
         .build()
         .expect("reqwest::Client builder should not fail with default config")
 }
