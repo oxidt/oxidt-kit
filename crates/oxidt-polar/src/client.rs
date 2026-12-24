@@ -320,7 +320,7 @@ impl PolarClient {
         };
 
         let request = CreateRedirectCheckoutRequest {
-            product_id: product_id.to_string(),
+            products: vec![product_id.to_string()],
             customer_id,
             customer_email: customer_email_opt,
             metadata: CheckoutMetadata {
@@ -496,7 +496,7 @@ impl PolarClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{bearer_token, method, path, query_param};
+    use wiremock::matchers::{bearer_token, body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_config(api_url: &str) -> PolarConfig {
@@ -1030,6 +1030,9 @@ mod tests {
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
                 .and(bearer_token("test_polar_token"))
+                .and(body_partial_json(
+                    serde_json::json!({"products": ["prod_starter_monthly"]}),
+                ))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_123",
                     "url": "https://checkout.polar.sh/checkout_123",

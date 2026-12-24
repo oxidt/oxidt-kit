@@ -129,7 +129,7 @@ pub(crate) struct CheckoutMetadata {
 /// Request payload for creating a redirect checkout session.
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateRedirectCheckoutRequest {
-    pub product_id: String,
+    pub products: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
