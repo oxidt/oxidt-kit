@@ -1890,6 +1890,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spent_or_expired_code_can_be_replaced_by_resend() {
+        use super::super::otp::{
+            CUSTOM_OTP_ATTEMPTS_KEY, CUSTOM_OTP_EXPIRES_AT_KEY, MAX_OTP_ATTEMPTS,
+        };
+        let store = Arc::new(OneUserStore {
+            user: Some(existing()),
+            ..Default::default()
+        });
+        let config = AuthConfig::default();
+
+        for expired in [true, false] {
+            let (state, sent) = state_with_email(store.clone());
+            let session = session();
+            plant_code(&state, &session).await;
+            session
+                .insert(super::LOGIN_EMAIL_KEY, "me@example.com")
+                .await
+                .unwrap();
+            if expired {
+                session.insert(CUSTOM_OTP_EXPIRES_AT_KEY, 1i64).await
+            } else {
+                session
+                    .insert(CUSTOM_OTP_ATTEMPTS_KEY, MAX_OTP_ATTEMPTS)
+                    .await
+            }
+            .unwrap();
+
+            // Refused however often it is tried, and told to request a new code.
+            for _ in 0..2 {
+                let refused = submit_code(&state, &config, &session).await.unwrap().0;
+                assert!(refused.error.unwrap().contains("request a new"));
+            }
+            let resent = super::resend_otp_handler(
+                Extension(state),
+                Extension(config.clone()),
+                session.clone(),
+            )
+            .await
+            .expect("the refusal sends the person here")
+            .0;
+            assert!(resent.success);
+            assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn passkey_only_offers_no_code_and_refuses_to_send_one() {
         let (state, sent) = state_with_passkey(false);
         let config = passkey_only(true);
