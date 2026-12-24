@@ -63,7 +63,13 @@ impl S3Client {
     pub fn new(config: S3Config) -> Result<Self> {
         config.validate()?;
         let (api_base, public_base) = config.resolve_bases()?;
-        let builder = || reqwest::Client::builder().connect_timeout(config.connect_timeout);
+        // A redirect is never S3's answer to use: the signature covers the
+        // host, and a proxy's login page would pass for the object.
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(config.connect_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+        };
         let http = builder().read_timeout(config.read_timeout).build()?;
         let upload_http = builder().build()?;
         Ok(Self {

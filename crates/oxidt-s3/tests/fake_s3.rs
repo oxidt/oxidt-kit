@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oxidt_s3::{PutOptions, S3Client, S3Config};
+use oxidt_s3::{Error, PutOptions, S3Client, S3Config};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -98,4 +98,23 @@ async fn an_empty_object_is_sent_with_its_length() {
         .unwrap();
     let request = seen.lock().unwrap()[0].to_lowercase();
     assert!(request.contains("\r\ncontent-length: 0\r\n"), "{request}");
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    let (client, _) = answering(|head| {
+        if head.contains("/login") {
+            response("200 OK", "<html>sign in</html>")
+        } else {
+            "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .into()
+        }
+    })
+    .await;
+    assert!(matches!(
+        client.exists("a").await,
+        Err(Error::Status { status: 302, .. })
+    ));
+    assert!(client.verify_connection().await.is_err());
+    assert!(client.get("a").await.is_err());
 }
