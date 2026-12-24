@@ -123,7 +123,8 @@ pub(crate) fn check_copy(body: &str) -> Result<()> {
 /// is the whole body. A 200 can also carry a bare `<Error>`: nothing is known
 /// to be deleted then.
 pub(crate) fn delete_errors(body: &str) -> Result<Vec<(String, String)>> {
-    if body.trim().is_empty() {
+    let body = body.trim_start();
+    if body.is_empty() {
         return Ok(Vec::new());
     }
     if let (Some(code), message) = parse_error(body) {
@@ -217,6 +218,8 @@ mod tests {
 
     #[test]
     fn delete_result_errors() {
+        let spaced = "\n<?xml version=\"1.0\"?><DeleteResult/>";
+        assert!(delete_errors(spaced).unwrap().is_empty());
         let body = r#"<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
 <Error><Key>locked.png</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>
 </DeleteResult>"#;

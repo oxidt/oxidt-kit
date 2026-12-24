@@ -431,7 +431,8 @@ impl S3Client {
 
             let result = req.headers(signed).send().await;
             let retryable = match &result {
-                Err(_) => true,
+                // An upload that ran out of time had plenty of it.
+                Err(e) => body.is_empty() || !e.is_timeout() || e.is_connect(),
                 Ok(resp) => {
                     resp.status().is_server_error()
                         || resp.status() == StatusCode::TOO_MANY_REQUESTS
