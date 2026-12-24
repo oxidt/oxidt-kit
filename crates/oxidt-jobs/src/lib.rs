@@ -227,8 +227,9 @@ pub trait Handler: Clone + Send + Sync + 'static {
         ATTEMPT_TIMEOUT
     }
     /// Insert recurring jobs, deduplicated by a time-bucketed `dedupe_key` so
-    /// replicas racing here enqueue once. Called every two seconds, also while
-    /// attempts run, so a long job cannot make a bucket pass unscheduled.
+    /// replicas racing here enqueue once. Called two seconds after the previous
+    /// call returned, also while attempts run, so a long job cannot make a bucket
+    /// pass unscheduled. A bucket shorter than that gap can still pass.
     fn schedule(&self) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
@@ -617,11 +618,11 @@ mod tests {
             .unwrap();
     }
 
-    /// Does what the payload says, and optionally panics while scheduling.
+    /// Does what the payload says, and panics the first time it schedules.
     #[derive(Clone)]
     struct Scripted {
         pool: PgPool,
-        panic_in_schedule: bool,
+        schedules: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Handler for Scripted {
         fn pool(&self) -> &PgPool {
@@ -640,14 +641,17 @@ mod tests {
                 .map_or(ATTEMPT_TIMEOUT, Duration::from_millis)
         }
         async fn schedule(&self) -> Result<(), sqlx::Error> {
-            assert!(!self.panic_in_schedule, "told to panic");
+            let earlier = self
+                .schedules
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(earlier > 0, "told to panic");
             Ok(())
         }
     }
     fn scripted(pool: &PgPool) -> Scripted {
         Scripted {
             pool: pool.clone(),
-            panic_in_schedule: false,
+            schedules: std::sync::Arc::default(),
         }
     }
     async fn add_scripted(pool: &PgPool, kind: &str, priority: i32, payload: serde_json::Value) {
@@ -662,10 +666,8 @@ mod tests {
         setup(&pool).await;
         add_scripted(&pool, "boom", 10, serde_json::json!({ "do": "panic" })).await;
         add_scripted(&pool, "next", 0, serde_json::json!({})).await;
-        let handler = Scripted {
-            panic_in_schedule: true,
-            ..scripted(&pool)
-        };
+        let handler = scripted(&pool);
+        let schedules = std::sync::Arc::clone(&handler.schedules);
         let (stop, handle) = spawn(handler, 1);
         let summary = || async {
             sqlx::query_as::<_, (String, String, Option<String>)>(
@@ -677,7 +679,7 @@ mod tests {
         };
         let mut rows = summary().await;
         for _ in 0..50 {
-            if rows[1].1 == "completed" {
+            if rows[1].1 == "completed" && schedules.load(std::sync::atomic::Ordering::SeqCst) > 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -690,6 +692,7 @@ mod tests {
                 ("next".into(), "completed".into(), None)
             ]
         );
+        assert!(schedules.load(std::sync::atomic::Ordering::SeqCst) > 1);
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
@@ -819,7 +822,7 @@ mod tests {
             }
             let handler = Scripted {
                 pool: unreachable,
-                panic_in_schedule: false,
+                ..scripted(&pool)
             };
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
