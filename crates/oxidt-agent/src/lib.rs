@@ -10,7 +10,14 @@ pub use http::topcoat_route;
 pub use http::{AuthError, HttpConfig, router};
 pub use oxidt_agent_core::{AccessError, Approval, Capability, Effect, Principal};
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -179,7 +186,13 @@ impl Agent {
                     ToolError::new("approval_required", error.to_string())
                 }
             })?;
-        (entry.handler)(principal, arguments).await
+        // A panic would end rmcp's task without a response, and the request would hang.
+        let mut call = (entry.handler)(principal, arguments);
+        std::future::poll_fn(move |cx| {
+            catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(cx)))
+                .unwrap_or_else(|_| Poll::Ready(Err(ToolError::new("internal", "The tool failed"))))
+        })
+        .await
     }
 }
 

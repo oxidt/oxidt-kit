@@ -368,6 +368,47 @@ async fn oversized_calls_do_not_reach_the_handler() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn a_panicking_handler_answers_with_an_error() {
+    let mut agent = Agent::new();
+    agent
+        .register(
+            Capability::new("boom", "Always panics", "read", Effect::Read),
+            |_, input: Lookup| async move {
+                assert!(input.query.is_empty(), "told to panic: {}", input.query);
+                Ok(input.query)
+            },
+        )
+        .unwrap();
+    let app = oxidt_agent::router(
+        Arc::new(agent),
+        HttpConfig {
+            allowed_hosts: vec!["localhost".into()],
+            allowed_origins: Vec::new(),
+            www_authenticate: HeaderValue::from_static("Bearer"),
+        },
+        |_| async {
+            Ok(Principal {
+                user_id: "u".into(),
+                tenant_id: "t".into(),
+                client_id: "c".into(),
+                grant_id: "g".into(),
+                permissions: ["read".into()].into(),
+            })
+        },
+    );
+    let call = json!({"name": "boom", "arguments": {"query": "hunter2"}});
+    let (status, _, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        request(&app, Some("any"), "localhost", "tools/call", call),
+    )
+    .await
+    .expect("the call was never answered");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["structuredContent"]["code"], "internal");
+    assert!(!body.to_string().contains("hunter2"), "{body}");
+}
+
 #[cfg(feature = "topcoat")]
 #[tokio::test]
 async fn same_endpoint_works_when_mounted_inside_topcoat() {
