@@ -3,7 +3,9 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use bytes::Bytes;
-use reqwest::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
 use reqwest::{Method, Response, StatusCode};
 use secrecy::ExposeSecret;
 use url::Url;
@@ -20,9 +22,14 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const MAX_PRESIGN: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `DeleteObjects` takes at most 1000 keys per request.
 const DELETE_BATCH: usize = 1000;
+/// The slowest upload, in bytes per second, that is still given time.
+const MIN_UPLOAD_RATE: f64 = 128.0 * 1024.0;
 
 struct Inner {
     http: reqwest::Client,
+    /// Without a read timeout: reqwest starts that clock with the request, so
+    /// it would cut off an upload that is still being sent.
+    upload_http: reqwest::Client,
     config: S3Config,
     /// Bucket root for signed requests, with a trailing slash.
     api_base: String,
@@ -56,13 +63,13 @@ impl S3Client {
     pub fn new(config: S3Config) -> Result<Self> {
         config.validate()?;
         let (api_base, public_base) = config.resolve_bases()?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout)
-            .build()?;
+        let builder = || reqwest::Client::builder().connect_timeout(config.connect_timeout);
+        let http = builder().read_timeout(config.read_timeout).build()?;
+        let upload_http = builder().build()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
+                upload_http,
                 config,
                 api_base,
                 public_base,
@@ -398,16 +405,24 @@ impl S3Client {
                 &creds,
                 SystemTime::now(),
             );
-            let mut req = self
-                .inner
-                .http
-                .request(method.clone(), url.clone())
-                .headers(signed);
-            if !body.is_empty() {
-                req = req.body(body.clone());
-            }
+            let req = if body.is_empty() {
+                let req = self.inner.http.request(method.clone(), url.clone());
+                // Without a body reqwest sends no length, and S3 answers 411.
+                if method == Method::PUT {
+                    req.header(CONTENT_LENGTH, 0)
+                } else {
+                    req
+                }
+            } else {
+                let sending = Duration::from_secs_f64(body.len() as f64 / MIN_UPLOAD_RATE);
+                self.inner
+                    .upload_http
+                    .request(method.clone(), url.clone())
+                    .timeout(self.inner.config.read_timeout.saturating_add(sending))
+                    .body(body.clone())
+            };
 
-            let result = req.send().await;
+            let result = req.headers(signed).send().await;
             let retryable = match &result {
                 Err(_) => true,
                 Ok(resp) => {

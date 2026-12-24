@@ -62,7 +62,7 @@ is what makes sharing one bucket between apps safe.
 | `path_prefix` | this app's prefix in the bucket |
 | `force_path_style` | `host/bucket/key` instead of `bucket.host/key` — RustFS, MinIO, endpoints without a wildcard cert |
 | `public_url_base` | bucket root for public reads when it differs from the API endpoint: a CDN, or Contabo's `https://eu2.contabostorage.com/<tenant>:<bucket>` |
-| `connect_timeout`, `read_timeout` | 10 s and 30 s; the read timeout is per read, so long uploads are not capped |
+| `connect_timeout`, `read_timeout` | 10 s and 30 s; the read timeout is per read, and an upload gets it on top of the time its body takes at 128 KiB/s |
 
 Env-var loading stays in the app; the switch that decides whether uploads
 are offered at all is an app decision.
