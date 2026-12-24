@@ -7,7 +7,7 @@ Every request goes through [`oxidt-egress`](../oxidt-egress).
 
 ```toml
 [dependencies]
-oxidt-caldav = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-caldav-v0.3.0" }
+oxidt-caldav = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-caldav-v0.3.1" }
 ```
 
 An app that also calls egress directly depends on `oxidt-caldav` only and
@@ -54,7 +54,9 @@ fail.
 
 **Reading times.** `ics::todos` and `ics::events` turn `TZID` times into UTC
 through the IANA zone they name. A floating time, or a zone name the tz
-database doesn't know, is taken as UTC.
+database doesn't know, is taken as UTC. Around a clock change RFC 5545 decides:
+a time that occurs twice is the first one, a skipped one uses the offset from
+before the gap.
 
 **No redirects, public https only.** The account URL is user input. A `PUT`
 that followed a redirect would write to a URL the user never saw.
@@ -69,7 +71,10 @@ caller, is `Error::OtherHost` and nothing is sent. The exception is iCloud:
 the calendar server needs its own `Account` with the folder as `base`.
 
 **Bodies are capped at 8 MiB.** Each response, error pages included, is read
-in chunks and abandoned past the cap (`Error::TooLarge`).
+in chunks and abandoned past the cap (`Error::TooLarge`). A multistatus with
+more than 64 attributes on an element or 64 namespace prefixes is `Error::Xml`,
+and `ics::todos` / `ics::events` read nothing from components nested more than
+16 deep: both exist only to exhaust the parser.
 
 ## API
 
