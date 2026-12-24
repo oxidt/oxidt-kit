@@ -500,16 +500,20 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
                  {open}{close}END:VEVENT\r\nEND:VCALENDAR\r\n"
             )
         };
-        assert_eq!(events(&nested("BEGIN:A\r\n", 3)).len(), 1);
-        for begin in [
-            "BEGIN:A\r\n",
-            "begin:A\r\n",
-            // Folded, and with a decoy `END` a mixed line ending could hide.
-            "BE\r\n GIN:A\r\n",
-            "BE\n\n  GIN:A\r\n",
-            "BEGIN:A\nX:a\nEND:A\n\r\n",
-        ] {
+        for begin in ["BEGIN:A\r\n", "begin:A\r\n", "BE\r\n GIN:A\r\n"] {
+            // The same text one level apart: the limit refuses it, not its syntax.
+            assert_eq!(events(&nested(begin, MAX_DEPTH - 2)).len(), 1, "{begin:?}");
+            assert!(
+                events(&nested(begin, MAX_DEPTH - 1)).is_empty(),
+                "{begin:?}"
+            );
             assert!(events(&nested(begin, 50_000)).is_empty(), "{begin:?}");
+        }
+        // Mixed line endings, which the depth check and the parser must read
+        // alike: here nothing nests, so the event is found.
+        for flat in ["BEGIN:A\nX:a\nEND:A\n\r\n", "BE\n\n  GIN:A\r\n"] {
+            let ics = nested("", 0).replace("END:VEVENT", &(flat.repeat(50_000) + "END:VEVENT"));
+            assert_eq!(events(&ics).len(), 1, "{flat:?}");
         }
     }
 
