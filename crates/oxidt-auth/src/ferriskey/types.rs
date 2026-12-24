@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// `Success` carries an OIDC `url` containing the `?code=&state=` we then
 /// exchange at the token endpoint. The other variants carry a temporary
 /// JWT that subsequent step-up calls must present as `Authorization: Bearer`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AuthenticateResponse {
     pub status: AuthenticationStatus,
     #[serde(default, alias = "login_url")]
@@ -24,6 +24,21 @@ pub struct AuthenticateResponse {
     pub message: Option<String>,
     #[serde(default)]
     pub required_actions: Option<Vec<String>>,
+}
+
+const REDACTED: &str = "[redacted]";
+
+impl std::fmt::Debug for AuthenticateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticateResponse")
+            .field("status", &self.status)
+            // Carries the authorization code.
+            .field("url", &self.url.as_ref().map(|_| REDACTED))
+            .field("token", &self.token.as_ref().map(|_| REDACTED))
+            .field("message", &self.message)
+            .field("required_actions", &self.required_actions)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
@@ -71,7 +86,7 @@ pub struct UserResponse {
 }
 
 /// Successful response from `/protocol/openid-connect/token`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct OidcTokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -80,6 +95,21 @@ pub struct OidcTokenResponse {
     pub id_token: Option<String>,
     #[serde(default)]
     pub refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for OidcTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcTokenResponse")
+            .field("access_token", &REDACTED)
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("id_token", &self.id_token.as_ref().map(|_| REDACTED))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .finish()
+    }
 }
 
 /// One credential listed by `/users/{id}/credentials`. FerrisKey returns
@@ -100,7 +130,7 @@ pub struct UserCredentialsResponse {
 
 /// Bundle representing a captured FerrisKey auth-flow session — what we
 /// stash in tower-sessions for the duration of one login attempt.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FerrisKeyFlow {
     /// Value of FerrisKey's `FERRISKEY_SESSION` cookie (a UUID).
     pub session_code: String,
@@ -123,12 +153,50 @@ pub struct FerrisKeyFlow {
     pub nonce: Option<String>,
 }
 
+/// Every field is a secret of the login in progress.
+impl std::fmt::Debug for FerrisKeyFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FerrisKeyFlow").finish_non_exhaustive()
+    }
+}
+
 // PasskeyInfo lives in crate::types (ungated) so both web + server can use it.
 pub use crate::types::PasskeyInfo;
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthenticateResponse, AuthenticationStatus, UsersResponse};
+    use super::{
+        AuthenticateResponse, AuthenticationStatus, FerrisKeyFlow, OidcTokenResponse, UsersResponse,
+    };
+
+    #[test]
+    fn debug_output_hides_tokens_and_codes() {
+        let response: AuthenticateResponse = serde_json::from_str(
+            r#"{"status":"Success","url":"https://app.example/cb?code=s3cret","token":"s3cret"}"#,
+        )
+        .unwrap();
+        let tokens: OidcTokenResponse = serde_json::from_str(
+            r#"{"access_token":"s3cret","token_type":"Bearer","expires_in":60,"id_token":"s3cret","refresh_token":"s3cret"}"#,
+        )
+        .unwrap();
+        let flow = FerrisKeyFlow {
+            session_code: "s3cret".to_string(),
+            state: "s3cret".to_string(),
+            temp_token: Some("s3cret".to_string()),
+            code_verifier: Some("s3cret".to_string()),
+            nonce: Some("s3cret".to_string()),
+        };
+        let data = crate::session::LoggedInData {
+            id: "u".to_string(),
+            sub: "u".to_string(),
+            email: "u@example.com".to_string(),
+            username: "u".to_string(),
+            avatar_url: None,
+            id_token: "s3cret".to_string(),
+        };
+        let text = format!("{response:?} {tokens:?} {flow:?} {data:?}");
+        assert!(!text.contains("s3cret"), "{text}");
+    }
 
     #[test]
     fn a_user_without_names_or_email_does_not_fail_the_list() {
