@@ -234,7 +234,10 @@ fn parse(ics: &str) -> Option<Calendar> {
     if too_deep(&unfolded) {
         return None;
     }
-    parser::read_calendar(&unfolded).ok().map(Calendar::from)
+    // Not `read_calendar`: it panics while it describes an error more than
+    // 65535 characters into a line.
+    let components = parser::read_calendar_simple(&unfolded).ok()?;
+    Some(Calendar::from(components))
 }
 
 /// Whether components in the unfolded `ics` nest past [`MAX_DEPTH`], or could
@@ -615,6 +618,13 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
                 When::Time("2026-09-18T07:00:00Z".parse().unwrap())
             );
         }
+    }
+
+    #[test]
+    fn a_calendar_cut_off_in_a_long_line_is_unreadable_instead_of_a_panic() {
+        let ics = format!("BEGIN:VCALENDAR\r\nX:{}", "a".repeat(70_000));
+        assert!(events(&ics).is_empty());
+        assert!(todos(&ics).is_empty());
     }
 
     #[test]
