@@ -586,12 +586,18 @@ pub fn LocalLoginPage(
             // pending"). Unmounting the button also closes the double-click
             // window.
             step.set(LoginStep::PasskeyChallenge);
-            crate::webauthn_helpers::abort_conditional_passkey().await;
+            // Read before the first await: "Back" bumps the counter while the
+            // abort or the options request is still running, and the prompt
+            // must not open on the email form then.
             let attempt = *passkey_attempt.peek();
             let stale = move || *passkey_attempt.peek() != attempt;
+            crate::webauthn_helpers::abort_conditional_passkey().await;
             let outcome: Result<(), String> = async {
                 let opts: OptionsResp =
                     wasm_post_json("/auth/session/passkey/conditional/options", body).await?;
+                if stale() {
+                    return Ok(());
+                }
                 let assertion =
                     crate::webauthn_helpers::browser_get_passkey(&opts.options.to_string()).await?;
                 if stale() {

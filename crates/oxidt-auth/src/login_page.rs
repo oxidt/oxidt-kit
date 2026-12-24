@@ -509,6 +509,15 @@ pub fn LoginPage(
                                 p { class: "text-sm text-base-content/50",
                                     {crate::locale::tr("Follow the prompt from your browser or device.")}
                                 }
+                                // Shown once the ceremony has failed: nothing
+                                // else on this step leads anywhere.
+                                if error_msg().is_some() {
+                                    button {
+                                        class: "btn btn-ghost btn-sm text-base-content/50",
+                                        onclick: on_back,
+                                        {crate::locale::tr("Back")}
+                                    }
+                                }
                             }
                         ),
 
@@ -1067,7 +1076,7 @@ fn start_session_flow(
 }
 
 /// Trigger the WebAuthn browser API to get a passkey assertion, then verify it.
-/// On failure/cancel, transitions to OtpCodeInput via the fallback endpoint.
+/// On failure/cancel, stays on the passkey step with the error and a way back.
 #[cfg(feature = "web")]
 fn trigger_passkey_auth(
     passkey_options: Signal<Option<String>>,
