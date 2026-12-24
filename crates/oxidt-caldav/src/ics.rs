@@ -70,9 +70,10 @@ fn zoned(local: NaiveDateTime, tzid: &str) -> Option<DateTime<Utc>> {
 /// escapes; the `\r` of a web form's `\r\n` and other control characters are
 /// not allowed in a value (RFC 5545 §3.3.11) and would go out raw.
 fn text(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
+    raw.replace("\r\n", "\n").replace('\r', "\n").replace(
+        |c: char| c.is_ascii_control() && !matches!(c, '\n' | '\t'),
+        "",
+    )
 }
 
 /// A calendar holding one VTODO. `priority` is iCalendar's 1 (highest) to 9
@@ -489,6 +490,13 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
             "{ics}"
         );
         assert!(!ics.contains("\nATTENDEE"), "{ics}");
+    }
+
+    #[test]
+    fn two_uids_that_differ_in_a_non_ascii_character_stay_apart() {
+        // U+0085 is a control character to Unicode, but text to RFC 5545.
+        let ics = todo("a\u{85}b\u{7f}", "s", "", None, None, stamped());
+        assert_eq!(todos(&ics)[0].uid, "a\u{85}b");
     }
 
     #[test]
