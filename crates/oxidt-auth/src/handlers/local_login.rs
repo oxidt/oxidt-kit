@@ -32,7 +32,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::handlers::otp::{
     CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_LAST_SENT_AT_KEY, CUSTOM_OTP_PURPOSE_KEY,
     CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT, RESEND_COOLDOWN_SECONDS, captcha_cfg,
-    clear_otp_state, generate_and_send_otp, verify_captcha_token, verify_otp_guarded,
+    clear_otp_state, generate_and_send_otp, resend_count, verify_captcha_token, verify_otp_guarded,
 };
 use crate::handlers::session_auth::{
     PASSWORD_ATTEMPTS_KEY, TOO_MANY_PASSWORD_ATTEMPTS, reserve_password_attempt,
@@ -254,13 +254,9 @@ async fn reset_pending_login_state(session: &tower_sessions::Session) -> AuthRes
 async fn resend_throttle_error(
     session: &tower_sessions::Session,
 ) -> AuthResult<Option<VerifyResponse>> {
-    let resend_count = session
-        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
-        .await?
-        .unwrap_or(0);
-    if resend_count >= MAX_RESEND_COUNT {
+    if resend_count(session).await? >= MAX_RESEND_COUNT {
         return Ok(Some(VerifyResponse::failed(
-            "Maximum resend attempts reached. Please start a new login.",
+            "Maximum resend attempts reached. Please try again later.",
         )));
     }
 
@@ -1962,6 +1958,45 @@ mod tests {
             assert!(resent.success);
             assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_out_of_codes_gets_them_back_an_hour_after_the_last() {
+        use super::{CUSTOM_OTP_LAST_SENT_AT_KEY, CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT};
+        let (state, sent) = state_with_email(Arc::new(OneUserStore {
+            user: Some(existing()),
+            ..Default::default()
+        }));
+        let session = session();
+        let config = AuthConfig {
+            password_login: true,
+            ..Default::default()
+        };
+        // Starting over mails nothing here, so this is the only way to a code.
+        let ask_for_code = async |minutes_since_last: i64| {
+            let last = chrono::Utc::now().timestamp() - minutes_since_last * 60;
+            session
+                .insert(CUSTOM_OTP_LAST_SENT_AT_KEY, last)
+                .await
+                .unwrap();
+            start(&state, &config, &session).await.unwrap();
+            passkey_fallback_to_otp(
+                Extension(state.clone()),
+                Extension(config.clone()),
+                session.clone(),
+            )
+            .await
+        };
+        session
+            .insert(CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT)
+            .await
+            .unwrap();
+
+        assert!(ask_for_code(59).await.is_err(), "the session cap holds");
+        assert!(ask_for_code(60).await.is_ok());
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let count = session.get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY).await;
+        assert_eq!(count.unwrap(), Some(1), "counting starts over");
     }
 
     #[tokio::test]

@@ -535,7 +535,8 @@ requests carrying one cookie each read the same count and the cap is met once
 per burst, not per request. The lock is in-process, so N replicas serving the
 same cookie at once can overshoot by at most N passes — a bound set by your
 deployment, not by the attacker. The five password attempts of a session count
-for 15 minutes. The local password step is also capped per account (10 failures
+for 15 minutes, its five emailed codes until an hour after the last one. The
+local password step is also capped per account (10 failures
 per 15 minutes, in-process, so N replicas allow N×), so a client discarding its
 cookie gets no fresh guesses; the FerrisKey password step leaves that to
 FerrisKey. Emailed codes are capped per address on both flows: 10 sent and 10

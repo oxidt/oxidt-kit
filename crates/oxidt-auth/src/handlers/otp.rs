@@ -32,6 +32,25 @@ pub(super) const CUSTOM_OTP_LAST_SENT_AT_KEY: &str = "custom_otp.last_sent_at";
 pub(super) const CUSTOM_OTP_RESEND_COUNT_KEY: &str = "custom_otp.resend_count";
 pub(super) const RESEND_COOLDOWN_SECONDS: i64 = 30;
 pub(super) const MAX_RESEND_COUNT: u32 = 5;
+/// The count lapses this long after the last code. The session outlives that
+/// by weeks, and only a login clears it, which may need the code it withholds.
+/// As long as the per-address cap ([`OtpGuard`]) counts.
+const RESEND_COUNT_WINDOW_SECONDS: i64 = 60 * 60;
+
+/// Codes this session has been sent that count towards [`MAX_RESEND_COUNT`].
+pub(super) async fn resend_count(session: &tower_sessions::Session) -> AuthResult<u32> {
+    let lapsed = session
+        .get::<i64>(CUSTOM_OTP_LAST_SENT_AT_KEY)
+        .await?
+        .is_some_and(|at| chrono::Utc::now().timestamp() - at >= RESEND_COUNT_WINDOW_SECONDS);
+    if lapsed {
+        return Ok(0);
+    }
+    Ok(session
+        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
+        .await?
+        .unwrap_or(0))
+}
 
 // ── Per-session attempt-counter serialisation ───────────────────────
 //
@@ -226,15 +245,11 @@ pub(super) async fn generate_and_send_otp(
             })?;
     }
 
+    // Read before the timestamp it depends on is replaced.
+    let count = resend_count(session).await?;
     session
         .insert(CUSTOM_OTP_LAST_SENT_AT_KEY, chrono::Utc::now().timestamp())
         .await?;
-
-    let count = session
-        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
-        .await
-        .unwrap_or(None)
-        .unwrap_or(0);
     session
         .insert(CUSTOM_OTP_RESEND_COUNT_KEY, count + 1)
         .await?;

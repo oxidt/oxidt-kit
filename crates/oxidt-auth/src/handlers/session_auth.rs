@@ -31,7 +31,7 @@ use crate::handlers::otp::{
     CUSTOM_OTP_ATTEMPTS_KEY, CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_EMAIL_KEY, CUSTOM_OTP_EXPIRES_AT_KEY,
     CUSTOM_OTP_LAST_SENT_AT_KEY, CUSTOM_OTP_PURPOSE_KEY, CUSTOM_OTP_RESEND_COUNT_KEY,
     MAX_RESEND_COUNT, RESEND_COOLDOWN_SECONDS, captcha_cfg, clear_otp_state, generate_and_send_otp,
-    lock_session, persist_now, verify_captcha_token, verify_otp_guarded,
+    lock_session, persist_now, resend_count, verify_captcha_token, verify_otp_guarded,
 };
 use crate::handlers::shared;
 use crate::handlers::shared::registration_allowed;
@@ -867,10 +867,7 @@ pub async fn resend_otp_handler(
         ));
     }
 
-    let resend_count = session
-        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
-        .await?
-        .unwrap_or(0);
+    let resend_count = resend_count(&session).await?;
     if resend_count >= MAX_RESEND_COUNT {
         warn!(email = %email, "OTP resend limit reached ({}/{})", resend_count, MAX_RESEND_COUNT);
         return Ok(Json(VerifyResponse {
@@ -1117,6 +1114,36 @@ mod tests {
     use super::*;
     use crate::handlers::shared::tests::{OneUserStore, state, victim};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn resend_works_again_an_hour_after_the_last_code() {
+        let session =
+            tower_sessions::Session::new(None, Arc::<tower_sessions::MemoryStore>::default(), None);
+        let state = state(Arc::default());
+        generate_and_send_otp(&state, &session, "me@example.com", "login")
+            .await
+            .unwrap();
+        session
+            .insert(LOGIN_EMAIL_KEY, "me@example.com")
+            .await
+            .unwrap();
+        session
+            .insert(CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT)
+            .await
+            .unwrap();
+        for (minutes, sends) in [(59, false), (60, true)] {
+            let last = chrono::Utc::now().timestamp() - minutes * 60;
+            session
+                .insert(CUSTOM_OTP_LAST_SENT_AT_KEY, last)
+                .await
+                .unwrap();
+            let resp = resend_otp_handler(Extension(state.clone()), session.clone())
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(resp.success, sends, "{minutes} minutes");
+        }
+    }
 
     #[tokio::test]
     async fn accepting_terms_twice_lands_on_the_apps_own_page() {
