@@ -167,18 +167,21 @@ pub fn resource_url(collection: &Url, uid: &str) -> Result<Url, Error> {
 /// Check that `url` is a WebDAV collection the account can reach — a folder to
 /// write files into. Returns it with a trailing slash.
 pub async fn validate_folder(account: &Account, url: &str) -> Result<Url, Error> {
-    let url = if url.ends_with('/') {
-        url.to_string()
-    } else {
-        format!("{url}/")
-    };
-    let url = check_url(&url, &UrlPolicy::default())?;
+    let url = folder_url(url)?;
     let (status, body) = propfind(account, &url, "0", RESOURCETYPE).await?;
     let folder = multistatus(status, &body)?.into_iter().next();
     if !folder.is_some_and(|r| r.collection) {
         return Err(Error::NotACollection);
     }
     Ok(url)
+}
+
+/// `url` with a trailing slash. Trimmed first, as [`check_url`] would: a slash
+/// put after a pasted line break or space names another folder.
+fn folder_url(url: &str) -> Result<Url, Error> {
+    let url = url.trim();
+    let slash = if url.ends_with('/') { "" } else { "/" };
+    Ok(check_url(&format!("{url}{slash}"), &UrlPolicy::default())?)
 }
 
 /// A client for `url`'s host alone, pinned to its checked addresses. Built per
@@ -662,6 +665,22 @@ mod tests {
             format!("<a {}/>", many(64, "a#='' ")),
         ] {
             assert_eq!(parse_multistatus(&text), Some(vec![]), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_folder_keeps_its_address_whatever_surrounds_it() {
+        for pasted in [
+            "https://dav.example.com/notes",
+            "https://dav.example.com/notes/",
+            " https://dav.example.com/notes \n",
+            "https://dav.example.com/notes/\n",
+        ] {
+            assert_eq!(
+                folder_url(pasted).unwrap().as_str(),
+                "https://dav.example.com/notes/",
+                "{pasted:?}"
+            );
         }
     }
 
