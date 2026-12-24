@@ -592,6 +592,11 @@ pub fn LocalLoginPage(
             let attempt = *passkey_attempt.peek();
             let stale = move || *passkey_attempt.peek() != attempt;
             crate::webauthn_helpers::abort_conditional_passkey().await;
+            // Asking for options now would replace the challenge of whatever
+            // login the user has started since.
+            if stale() {
+                return;
+            }
             let outcome: Result<(), String> = async {
                 let opts: OptionsResp =
                     wasm_post_json("/auth/session/passkey/conditional/options", body).await?;
