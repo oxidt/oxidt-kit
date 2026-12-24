@@ -10,7 +10,7 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
-/// Collects every field recorded on spans, as `name=value` strings.
+/// Collects every field recorded on spans and events, as `name=value` strings.
 #[derive(Clone, Default)]
 struct Fields(Arc<Mutex<Vec<String>>>);
 
@@ -32,6 +32,9 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Fields {
     fn on_record(&self, _: &Id, values: &Record<'_>, _: Context<'_, S>) {
         values.record(&mut self.clone());
     }
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        event.record(&mut self.clone());
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -42,6 +45,16 @@ struct Input {
 
 #[derive(Serialize, JsonSchema)]
 struct Output {}
+
+fn principal() -> Principal {
+    Principal {
+        user_id: "u".into(),
+        tenant_id: "t".into(),
+        client_id: "c".into(),
+        grant_id: "g".into(),
+        permissions: ["notes:read".into()].into(),
+    }
+}
 
 #[tokio::test]
 async fn tool_span_records_otel_fields_without_arguments() {
@@ -56,15 +69,8 @@ async fn tool_span_records_otel_fields_without_arguments() {
             |_, _: Input| async { Err::<Output, _>(ToolError::new("not_found", "Missing")) },
         )
         .unwrap();
-    let principal = Principal {
-        user_id: "u".into(),
-        tenant_id: "t".into(),
-        client_id: "c".into(),
-        grant_id: "g".into(),
-        permissions: ["notes:read".into()].into(),
-    };
     let result = agent
-        .invoke(principal, "fail", json!({"secret": "hunter2"}))
+        .invoke(principal(), "fail", json!({"secret": "hunter2"}))
         .await;
     assert_eq!(result.unwrap_err().code, "not_found");
 
@@ -84,4 +90,30 @@ async fn tool_span_records_otel_fields_without_arguments() {
         );
     }
     assert!(!recorded.iter().any(|f| f.contains("hunter2")));
+}
+
+#[cfg(feature = "durable")]
+#[tokio::test]
+async fn storage_failures_are_logged_with_their_cause_but_not_returned() {
+    let fields = Fields::default();
+    let _guard = tracing_subscriber::registry()
+        .with(fields.clone())
+        .set_default();
+    let pool = sqlx::PgPool::connect_lazy("postgres://unused:unused@localhost/unused").unwrap();
+    pool.close().await;
+    let mut agent = Agent::new();
+    let actions = Arc::new(oxidt_agent::durable::Actions::new(pool));
+    actions
+        .register_status_tool(&mut agent, "notes:read")
+        .unwrap();
+    let id = "b8d0ea76-bc2f-40a9-a9b4-3eeb493cc4c0";
+    let error = agent
+        .invoke(principal(), "get_action", json!({"request_id": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "storage_unavailable");
+    assert_eq!(error.message, "Action storage is unavailable");
+    let recorded = fields.0.lock().unwrap().clone();
+    let cause = format!("error={}", sqlx::Error::PoolClosed);
+    assert!(recorded.contains(&cause), "{recorded:?}");
 }

@@ -185,8 +185,18 @@ pub enum Error {
     Attempt(&'static str),
 }
 
+impl Error {
+    /// The caller only learns that storage failed; the cause is for the host's log.
+    fn log_cause(&self) {
+        if let Self::Storage(error) = self {
+            tracing::error!(%error, "Agent action storage failed");
+        }
+    }
+}
+
 impl From<Error> for ToolError {
     fn from(error: Error) -> Self {
+        error.log_cause();
         let code = match error {
             Error::Unavailable => "unavailable",
             Error::Conflict => "conflict",
@@ -524,6 +534,7 @@ impl Actions {
         // Attempts are counted at claim, so this is the final one once they meet.
         let last = job.attempts >= job.max_attempts;
         self.execute(id, resolver, last).await.map_err(|error| {
+            error.log_cause();
             oxidt_jobs::JobFailure::Safe(match error {
                 Error::Attempt(code) => code,
                 _ => "Agent action attempt failed",
