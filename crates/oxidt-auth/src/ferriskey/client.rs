@@ -41,6 +41,24 @@ fn realm_url(base: &str, realm: &str, path: &str) -> String {
     )
 }
 
+/// `id` as one path segment. FerrisKey's ids are UUIDs; anything else (`..`, a
+/// slash, a query) would aim the service account's call at another resource.
+fn path_id(id: &str) -> AuthResult<&str> {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        Ok(id)
+    } else {
+        Err(AuthError::BadRequest("Invalid id".to_string()))
+    }
+}
+
+fn user_url(base: &str, realm: &str, user_id: &str) -> AuthResult<String> {
+    Ok(realm_url(
+        base,
+        realm,
+        &format!("/users/{}", path_id(user_id)?),
+    ))
+}
+
 /// Decode a successful (2xx) JSON response or convert a non-2xx into a typed
 /// `FerrisKeyError`. Use this instead of `.error_for_status()?.json()` because
 /// we want the response body in the error for tracing.
@@ -389,7 +407,7 @@ pub async fn set_email_verified(
     user_id: &str,
     email: &str,
 ) -> AuthResult<()> {
-    let url = realm_url(base, realm, &format!("/users/{user_id}"));
+    let url = user_url(base, realm, user_id)?;
     let resp = http()
         .put(&url)
         .bearer_auth(service_token)
@@ -409,7 +427,7 @@ pub async fn update_display_name(
     user_id: &str,
     display_name: &str,
 ) -> AuthResult<()> {
-    let url = realm_url(base, realm, &format!("/users/{user_id}"));
+    let url = user_url(base, realm, user_id)?;
     let resp = http()
         .put(&url)
         .bearer_auth(service_token)
@@ -426,7 +444,7 @@ pub async fn list_user_credentials(
     service_token: &str,
     user_id: &str,
 ) -> AuthResult<Vec<UserCredential>> {
-    let url = realm_url(base, realm, &format!("/users/{user_id}/credentials"));
+    let url = format!("{}/credentials", user_url(base, realm, user_id)?);
     let resp = http().get(&url).bearer_auth(service_token).send().await?;
     let body: UserCredentialsResponse = json_or_error(resp, "list_user_credentials").await?;
     Ok(body.data)
@@ -472,10 +490,10 @@ pub async fn delete_user_credential(
     user_id: &str,
     credential_id: &str,
 ) -> AuthResult<()> {
-    let url = realm_url(
-        base,
-        realm,
-        &format!("/users/{user_id}/credentials/{credential_id}"),
+    let url = format!(
+        "{}/credentials/{}",
+        user_url(base, realm, user_id)?,
+        path_id(credential_id)?
     );
     let resp = http()
         .delete(&url)
@@ -499,7 +517,7 @@ pub async fn delete_user(
     service_token: &str,
     user_id: &str,
 ) -> AuthResult<bool> {
-    let url = realm_url(base, realm, &format!("/users/{user_id}"));
+    let url = user_url(base, realm, user_id)?;
     let resp = http()
         .delete(&url)
         .bearer_auth(service_token)
@@ -834,6 +852,36 @@ mod tests {
             )
         );
         assert!(head.contains("authorization: bearer svc-token\r\n"));
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_not_one_path_segment_is_refused() {
+        // Unchecked, `..` would turn "remove this credential" into a DELETE
+        // of another user's record.
+        for id in [
+            "../../u-2",
+            "..",
+            "u-2?x=",
+            "u-2/credentials/c",
+            "%2e%2e",
+            "",
+        ] {
+            let (base, rx) = one_shot_server("200 OK");
+            let refused = |r: AuthResult<()>| matches!(r, Err(AuthError::BadRequest(_)));
+            assert!(
+                refused(delete_user_credential(&base, "oxidt", "t", "u-1", id).await),
+                "{id:?}"
+            );
+            assert!(refused(
+                delete_user(&base, "oxidt", "t", id).await.map(drop)
+            ));
+            assert!(refused(
+                list_user_credentials(&base, "oxidt", "t", id)
+                    .await
+                    .map(drop)
+            ));
+            assert!(rx.try_recv().is_err(), "{id:?} was sent");
+        }
     }
 
     #[test]
