@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -795,32 +795,38 @@ async fn a_new_allowance_replaces_the_active_one(pool: PgPool) {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 struct Payment {
-    #[schemars(range(max = 1e18))]
+    #[schemars(range(min = -984.5957688546605, max = 1e18))]
     amount: f64,
 }
-struct Pay;
+#[derive(Default)]
+struct Pay {
+    paid: Arc<Mutex<Vec<u64>>>,
+}
 impl Action for Pay {
     type Input = Payment;
     type Output = Payment;
     async fn execute(&self, _: ActionContext<'_>, input: Payment) -> Result<Payment, ToolError> {
+        self.paid.lock().unwrap().push(input.amount.to_bits());
         Ok(input)
     }
 }
 
 #[sqlx::test(migrations = false)]
-async fn floats_changed_by_storage_still_match_their_own_request(pool: PgPool) {
+async fn floats_run_exactly_as_submitted(pool: PgPool) {
     setup(&pool).await;
     let mut agent = Agent::new();
     let mut actions = Actions::new(pool.clone());
+    let pay = Pay::default();
+    let paid = pay.paid.clone();
     actions
         .register(
             &mut agent,
             Capability::new("pay", "Pay", "notes:write", Effect::Write),
-            Pay,
+            pay,
         )
         .unwrap();
-    // The first reads back from JSONB one bit off, the second as an integer.
-    for amount in [984.5957688546605, 1e16] {
+    // Without care, the first reads back one bit off and the second as an integer.
+    for amount in [984.5957688546605, 1e16, 1e300, 5e-324] {
         let id = Uuid::new_v4();
         let submit = async |amount: f64| {
             let request = json!({"request_id":id,"arguments":{"amount":amount}});
@@ -829,8 +835,10 @@ async fn floats_changed_by_storage_still_match_their_own_request(pool: PgPool) {
         for _ in 0..2 {
             assert_eq!(submit(amount).await.unwrap()["status"], "pending");
         }
-        assert_eq!(submit(amount + 2.0).await.unwrap_err().code, "conflict");
+        assert_eq!(submit(amount.next_up()).await.unwrap_err().code, "conflict");
         let resolver = Resolver(AtomicBool::new(true));
+        let row = actions.review(&reviewer(), id).await.unwrap();
+        assert_eq!(row.arguments, json!({"amount":amount}));
         actions
             .decide(&reviewer(), id, true, &resolver)
             .await
@@ -838,7 +846,112 @@ async fn floats_changed_by_storage_still_match_their_own_request(pool: PgPool) {
         run_next(&pool, &actions).await;
         let row = actions.get(&principal(), id).await.unwrap();
         assert_eq!(row.status, "completed");
+        assert_eq!(paid.lock().unwrap().pop(), Some(amount.to_bits()));
     }
+}
+
+#[sqlx::test(migrations = false)]
+async fn allowances_cover_definitions_with_floats(pool: PgPool) {
+    setup(&pool).await;
+    let mut agent = Agent::new();
+    let mut actions = Actions::new(pool.clone());
+    actions
+        .register(
+            &mut agent,
+            Capability::new("pay", "Pay", "notes:write", Effect::Write).with_allowances(),
+            Pay::default(),
+        )
+        .unwrap();
+    let submit = async |id: Uuid| {
+        let request = json!({"request_id":id,"arguments":{"amount":1.5}});
+        agent.invoke(principal(), "pay", request).await.unwrap()
+    };
+    let id = Uuid::new_v4();
+    submit(id).await;
+    actions
+        .approve_and_allow(&reviewer(), id, HOUR, &Resolver(AtomicBool::new(true)))
+        .await
+        .unwrap();
+    assert_eq!(submit(Uuid::new_v4()).await["status"], "queued");
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Setting {
+    value: Value,
+}
+struct Set(Arc<Mutex<Vec<Value>>>);
+impl Action for Set {
+    type Input = Setting;
+    type Output = Setting;
+    async fn execute(&self, _: ActionContext<'_>, input: Setting) -> Result<Setting, ToolError> {
+        self.0.lock().unwrap().push(input.value.clone());
+        Ok(input)
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn integers_and_floats_of_equal_value_are_different_arguments(pool: PgPool) {
+    setup(&pool).await;
+    let mut agent = Agent::new();
+    let mut actions = Actions::new(pool.clone());
+    let values = Arc::default();
+    actions
+        .register(
+            &mut agent,
+            Capability::new("set", "Set", "notes:write", Effect::Write)
+                .with_approval(Approval::NotRequired),
+            Set(Arc::clone(&values)),
+        )
+        .unwrap();
+    let ten_quadrillion = 10_000_000_000_000_000_u64;
+    for (value, other) in [
+        (json!(1), json!(1.0)),
+        (json!(1.0), json!(1)),
+        (json!(1e16), json!(ten_quadrillion)),
+        (json!(ten_quadrillion), json!(1e16)),
+    ] {
+        let id = Uuid::new_v4();
+        let submit = async |value: &Value| {
+            let request = json!({"request_id":id,"arguments":{"value":value}});
+            agent.invoke(principal(), "set", request).await
+        };
+        assert_eq!(submit(&value).await.unwrap()["status"], "queued");
+        assert_eq!(submit(&other).await.unwrap_err().code, "conflict");
+        run_next(&pool, &actions).await;
+        assert_eq!(values.lock().unwrap().pop(), Some(value));
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn retention_racing_a_resubmission_is_not_a_storage_failure(pool: PgPool) {
+    setup(&pool).await;
+    let (agent, _) = registry(&pool, "1", Approval::Required, false);
+    let id = Uuid::new_v4();
+    let done = AtomicBool::new(false);
+    let prune = async {
+        while !done.load(Ordering::SeqCst) {
+            sqlx::query("DELETE FROM agent_actions")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let resubmit = async {
+        let request = json!({"request_id":id,"arguments":{"text":"reviewed text"}});
+        let mut codes = std::collections::BTreeSet::new();
+        for _ in 0..300 {
+            // Two at once, so one of them finds a row it did not insert.
+            let (a, b) = tokio::join!(
+                agent.invoke(principal(), "save", request.clone()),
+                agent.invoke(principal(), "save", request.clone())
+            );
+            codes.extend([a, b].into_iter().filter_map(|r| r.err()).map(|e| e.code));
+        }
+        done.store(true, Ordering::SeqCst);
+        codes
+    };
+    let (codes, ()) = tokio::join!(resubmit, prune);
+    assert!(!codes.contains("storage_unavailable"), "{codes:?}");
 }
 
 #[sqlx::test(migrations = false)]

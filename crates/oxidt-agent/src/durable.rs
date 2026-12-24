@@ -5,7 +5,7 @@
 //! external effects here: enqueue an outbox entry in this transaction instead.
 //! An action row lock serializes attempts; the mutation and result commit together.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -511,19 +511,13 @@ impl Actions {
         row: &RequestRecord,
         resolver: &R,
     ) -> Result<Option<Principal>, sqlx::Error> {
-        let Some(entry) = self.entries.get(&row.name) else {
+        let Some(entry) = self
+            .entries
+            .get(&row.name)
+            .filter(|entry| entry.definition == row.definition)
+        else {
             return Ok(None);
         };
-        // Compared in the database: see `submit`.
-        let unchanged: bool =
-            sqlx::query_scalar("SELECT definition=$2 FROM agent_actions WHERE id=$1")
-                .bind(row.id)
-                .bind(&entry.definition)
-                .fetch_one(&mut *connection)
-                .await?;
-        if !unchanged {
-            return Ok(None);
-        }
         let identity = row.identity();
         Ok(resolver
             .resolve(connection, &identity)
@@ -685,6 +679,32 @@ async fn record(connection: &mut PgConnection, id: Uuid) -> Result<RequestRecord
     })
 }
 
+/// JSON text that JSONB returns as the same `Value`. JSONB drops exponents, so a
+/// float written as `1e16` would come back as an integer; `.0` keeps it a float.
+fn exact_json(value: &Value) -> Result<String, sqlx::Error> {
+    struct Exact;
+    impl serde_json::ser::Formatter for Exact {
+        fn write_f64<W: ?Sized + io::Write>(
+            &mut self,
+            writer: &mut W,
+            value: f64,
+        ) -> io::Result<()> {
+            if value.fract() == 0.0 {
+                write!(writer, "{value}.0")
+            } else {
+                write!(writer, "{value}")
+            }
+        }
+    }
+    let mut json = Vec::new();
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut json, Exact,
+        ))
+        .map_err(|error| sqlx::Error::Encode(error.into()))?;
+    String::from_utf8(json).map_err(|error| sqlx::Error::Encode(error.into()))
+}
+
 fn job_key(id: Uuid) -> String {
     format!("oxidt-agent:{id}")
 }
@@ -775,25 +795,15 @@ async fn submit(
     };
     // The allowance stands in for the requesting user's own review.
     let reviewed_by = allowance_id.map(|_| &principal.user_id);
-    let inserted = sqlx::query("INSERT INTO agent_actions (id,user_id,tenant_id,client_id,grant_id,name,definition,arguments,status,reviewed_by,reviewed_at,allowance_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $10::TEXT IS NULL THEN NULL ELSE NOW() END,$11) ON CONFLICT (id) DO NOTHING")
-        .bind(id).bind(&principal.user_id).bind(&principal.tenant_id).bind(&principal.client_id).bind(&principal.grant_id).bind(&capability.name).bind(definition).bind(&arguments).bind(status).bind(reviewed_by).bind(allowance_id)
+    let inserted = sqlx::query("INSERT INTO agent_actions (id,user_id,tenant_id,client_id,grant_id,name,definition,arguments,status,reviewed_by,reviewed_at,allowance_id) VALUES ($1,$2,$3,$4,$5,$6,$7::JSONB,$8::JSONB,$9,$10,CASE WHEN $10::TEXT IS NULL THEN NULL ELSE NOW() END,$11) ON CONFLICT (id) DO NOTHING")
+        .bind(id).bind(&principal.user_id).bind(&principal.tenant_id).bind(&principal.client_id).bind(&principal.grant_id).bind(&capability.name).bind(exact_json(definition)?).bind(exact_json(&arguments)?).bind(status).bind(reviewed_by).bind(allowance_id)
         .execute(&mut *tx).await?.rows_affected();
     let row = record(&mut tx, id).await?;
     if !row.identity().matches(&principal) {
         return Err(Error::Unavailable);
     }
-    // Compared in the database: JSONB stores exact decimals, but reading them back
-    // can change a float (1e16 returns as an integer, others move by one bit).
-    let same: bool = sqlx::query_scalar(
-        "SELECT name=$2 AND definition=$3 AND arguments=$4 FROM agent_actions WHERE id=$1",
-    )
-    .bind(id)
-    .bind(&capability.name)
-    .bind(definition)
-    .bind(&arguments)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !same {
+    // Not in SQL: JSONB equality cannot tell 1 from 1.0, but a handler can.
+    if row.name != capability.name || row.definition != *definition || row.arguments != arguments {
         return Err(Error::Conflict);
     }
     if inserted == 1 && status == "queued" {
