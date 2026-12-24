@@ -16,7 +16,7 @@ use lettre::transport::smtp::extension::{
 };
 use secrecy::ExposeSecret;
 
-use crate::error::{DeliveryUnknown, Error, Result};
+use crate::error::{DeliveryUnknown, Error, Result, enhanced_code};
 use crate::types::{Email, SmtpConfig, SmtpSecurity};
 
 const MAX_RETRIES: u32 = 3;
@@ -144,7 +144,8 @@ impl Relay {
     async fn connect(&self) -> core::result::Result<AsyncSmtpConnection, SmtpError> {
         let hello = ClientId::default();
         let tls = self.implicit_tls().cloned();
-        let timeout = Some(self.timeout);
+        // Per address of the host: a dead first one must leave time for the next.
+        let timeout = Some(self.timeout / 4);
         let mut conn =
             AsyncSmtpConnection::connect_tokio1(self.address(), timeout, &hello, tls, None).await?;
         if let Some(tls) = &self.tls {
@@ -260,12 +261,16 @@ fn before_recipient(e: SmtpError) -> Error {
     }
 }
 
-/// Without the relay's answer nobody knows whether it took the message.
+/// Without the relay's answer nobody knows whether it took the message. A
+/// refusal is about the message or us (spam, size, quota, an unverified sender)
+/// unless its code names the recipient: `RCPT` was accepted.
 fn after_message(e: SmtpError) -> Error {
-    if e.status().is_some() {
-        e.into()
-    } else {
+    if e.status().is_none() {
         DeliveryUnknown::error(e)
+    } else if e.is_permanent() && !enhanced_code(&e).starts_with("5.1.") {
+        lettre::error::Error::Io(io::Error::other(e)).into()
+    } else {
+        e.into()
     }
 }
 
@@ -693,6 +698,13 @@ mod relay {
     async fn only_a_refused_recipient_is_permanent() {
         let sender = |mail| Answers { mail, ..HEALTHY };
         let recipient = |rcpt| Answers { rcpt, ..HEALTHY };
+        let message = |answer| Answers {
+            first_message: Some(answer),
+            next_messages: answer,
+            ..HEALTHY
+        };
+        // Longer than the relay takes for the first message.
+        let limit = LATE * 3;
         for (answers, permanent) in [
             (recipient("550 no such user"), true),
             (recipient("550 5.1.1 <to@example.com>: User unknown"), true),
@@ -707,17 +719,24 @@ mod relay {
                 recipient("550 5.1.8 <from@example.com>: Domain not found"),
                 false,
             ),
+            (recipient("550 5.4.5 Daily sending limit exceeded"), false),
+            (message("554 Email address is not verified"), false),
+            (message("552 5.3.4 Message too big"), false),
+            (message("550 5.1.1 User unknown"), true),
             (sender("530 authentication required"), false),
             (sender("535 bad credentials"), false),
         ] {
-            let answer = format!("{} / {}", answers.mail, answers.rcpt);
+            let answer = format!(
+                "{} / {} / {}",
+                answers.mail, answers.rcpt, answers.next_messages
+            );
             let (config, _) = relay(Some(answers));
-            let err = send_once(&config, email(), LIMIT).await.unwrap_err();
+            let err = send_once(&config, email(), limit).await.unwrap_err();
             assert_eq!(err.is_permanent(), permanent, "{answer}");
             assert!(!err.is_delivery_unknown(), "{answer}");
 
             let sent = tokio::task::spawn_blocking(move || {
-                SmtpClientImpl::with_timeout(config, LIMIT)
+                SmtpClientImpl::with_timeout(config, limit)
                     .unwrap()
                     .send_email(email())
             });
