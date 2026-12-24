@@ -155,7 +155,11 @@ impl PolarClient {
     pub async fn delete_customer(&self, customer_id: &str) -> PolarResult<()> {
         let resp = self
             .http_client
-            .delete(format!("{}/customers/{}", self.config.api_url, customer_id))
+            .delete(format!(
+                "{}/customers/{}",
+                self.config.api_url,
+                path_id(customer_id)?
+            ))
             .bearer_auth(&self.config.access_token)
             .send()
             .await?;
@@ -420,7 +424,8 @@ impl PolarClient {
             .http_client
             .get(format!(
                 "{}/orders/{}/invoice",
-                self.config.api_url, order_id
+                self.config.api_url,
+                path_id(order_id)?
             ))
             .bearer_auth(&self.config.access_token)
             .send()
@@ -496,6 +501,19 @@ impl PolarClient {
     }
 }
 
+/// An ID that goes into a URL path, where `/`, `?` or `..` would reach another
+/// endpoint.
+fn path_id(id: &str) -> PolarResult<&str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PolarError::Validation("Invalid Polar ID".into()));
+    }
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +535,30 @@ mod tests {
         let client = PolarClient::new(test_config("http://unused"));
         assert!(!format!("{client:?}").contains("test_polar_token"));
         assert!(!format!("{:?}", test_config("http://unused")).contains("test_polar_token"));
+    }
+
+    /// An ID must not reach another endpoint, such as revoking a subscription.
+    #[tokio::test]
+    async fn path_ids_are_validated() {
+        let mock_server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"url": "https://x"})),
+            )
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let client = PolarClient::new(test_config(&mock_server.uri()));
+        for id in ["", "../subscriptions/sub_1", "a?b", "a%2Fb"] {
+            assert!(matches!(
+                client.delete_customer(id).await,
+                Err(PolarError::Validation(_))
+            ));
+            assert!(matches!(
+                client.get_order_invoice_url(id).await,
+                Err(PolarError::Validation(_))
+            ));
+        }
     }
 
     // ============================================================
