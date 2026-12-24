@@ -15,7 +15,7 @@ it can be persisted in per-tenant settings.
 
 **The app's own sender** — build once, share it. The transport pools
 connections and retries transient failures up to 3 attempts, backing off 1s then
-2s.
+2s. A timeout is not retried: the relay may have taken the message already.
 
 ```rust
 use oxidt_smtp::{AsyncSmtpClient, AsyncSmtpClientImpl, Email, SmtpConfig, SmtpSecurity};
@@ -73,7 +73,9 @@ Gmail/Yahoo bulk-sender rules. Leave it unset for transactional 1:1 mail.
 
 `Error::is_permanent()` separates a 5xx reply or an invalid recipient address
 (suppress the recipient) from a 4xx or a connection/TLS failure (try again
-later). Every send is bounded by a 20s timeout.
+later). Every async attempt is bounded
+by 20s plus the message's size at 128 KiB/s; the blocking client applies the 20s
+to each read and write.
 
 ## Tests
 

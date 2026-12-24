@@ -1,6 +1,10 @@
+use std::error::Error as _;
 use std::future::Future;
+use std::io;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use lettre::address::Envelope;
 use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::{Attachment, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -18,6 +22,9 @@ const INITIAL_BACKOFF_MS: u64 = 1000;
 /// Per-send transport timeout. A relay that hangs must not stall a shared email
 /// job queue, so every connect+send is bounded.
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+/// The slowest transfer, in bytes per second, a large message is still given
+/// time for on top of [`SEND_TIMEOUT`].
+const MIN_SEND_RATE: f64 = 128.0 * 1024.0;
 
 const FALLBACK_TEXT: &str = "If this message isn't displaying correctly, please enable HTML in your email settings or try a different email client.";
 
@@ -59,9 +66,24 @@ fn build_message(email: Email, from: &str) -> Result<Message> {
     Ok(builder.multipart(multipart)?)
 }
 
-/// Returns true if the error is a transport-level error worth retrying.
+/// Returns true if the error is a transport-level error worth retrying. Not a
+/// timeout: the relay may have taken the message and be slow to say so, and a
+/// second attempt would be a second mail.
 fn is_retryable(err: &Error) -> bool {
-    matches!(err, Error::SmtpTransportError(_)) && !err.is_permanent()
+    matches!(err, Error::SmtpTransportError(e) if !e.is_permanent() && !is_timeout(e))
+}
+
+/// lettre's own `is_timeout` misses the `WouldBlock` that a blocking socket's
+/// timeout is on Unix.
+fn is_timeout(err: &lettre::transport::smtp::Error) -> bool {
+    std::iter::successors(err.source(), |&e| e.source())
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        })
 }
 
 fn credentials(config: &SmtpConfig) -> Credentials {
@@ -71,51 +93,77 @@ fn credentials(config: &SmtpConfig) -> Credentials {
     )
 }
 
-fn build_sync_transport(config: &SmtpConfig) -> Result<SmtpTransport> {
+fn build_sync_transport(config: &SmtpConfig, timeout: Duration) -> Result<SmtpTransport> {
     let transport = match config.security {
         SmtpSecurity::None => {
             tracing::warn!(host = %config.host, "SMTP transport is plaintext (no TLS, no auth)");
             SmtpTransport::builder_dangerous(&config.host)
                 .port(config.port)
-                .timeout(Some(SEND_TIMEOUT))
+                .timeout(Some(timeout))
                 .build()
         }
         SmtpSecurity::Tls => SmtpTransport::relay(&config.host)?
             .port(config.port)
             .credentials(credentials(config))
-            .timeout(Some(SEND_TIMEOUT))
+            .timeout(Some(timeout))
             .build(),
         SmtpSecurity::StartTls => SmtpTransport::starttls_relay(&config.host)?
             .port(config.port)
             .credentials(credentials(config))
-            .timeout(Some(SEND_TIMEOUT))
+            .timeout(Some(timeout))
             .build(),
     };
     Ok(transport)
 }
 
-fn build_async_transport(config: &SmtpConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
+fn build_async_transport(
+    config: &SmtpConfig,
+    timeout: Duration,
+) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
     type T = AsyncSmtpTransport<Tokio1Executor>;
     let transport = match config.security {
         SmtpSecurity::None => {
             tracing::warn!(host = %config.host, "SMTP transport is plaintext (no TLS, no auth)");
             T::builder_dangerous(&config.host)
                 .port(config.port)
-                .timeout(Some(SEND_TIMEOUT))
+                .timeout(Some(timeout))
                 .build()
         }
         SmtpSecurity::Tls => T::relay(&config.host)?
             .port(config.port)
             .credentials(credentials(config))
-            .timeout(Some(SEND_TIMEOUT))
+            .timeout(Some(timeout))
             .build(),
         SmtpSecurity::StartTls => T::starttls_relay(&config.host)?
             .port(config.port)
             .credentials(credentials(config))
-            .timeout(Some(SEND_TIMEOUT))
+            .timeout(Some(timeout))
             .build(),
     };
     Ok(transport)
+}
+
+/// One attempt. lettre bounds only the connect of an async transport, so a
+/// relay that goes quiet after it would hold the send forever. `None`: out of
+/// time. Its connection may still owe a reply, so `transport` must not be used
+/// again: the next message would read that reply as its own.
+async fn send_bounded(
+    transport: &AsyncSmtpTransport<Tokio1Executor>,
+    envelope: &Envelope,
+    raw: &[u8],
+    timeout: Duration,
+) -> Option<Result<()>> {
+    let limit = timeout + Duration::from_secs_f64(raw.len() as f64 / MIN_SEND_RATE);
+    let sent = tokio::time::timeout(limit, transport.send_raw(envelope, raw)).await;
+    Some(sent.ok()?.map(|_| ()).map_err(Error::from))
+}
+
+fn timed_out() -> Error {
+    let e = io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the SMTP relay did not answer in time",
+    );
+    lettre::error::Error::Io(e).into()
 }
 
 fn log_retry(attempt: u32, backoff: u64) {
@@ -150,7 +198,11 @@ impl SmtpClientImpl {
     /// # Errors
     /// Returns an error if the relay hostname is unusable.
     pub fn new(config: SmtpConfig) -> Result<Self> {
-        let transport = build_sync_transport(&config)?;
+        Self::with_timeout(config, SEND_TIMEOUT)
+    }
+
+    fn with_timeout(config: SmtpConfig, timeout: Duration) -> Result<Self> {
+        let transport = build_sync_transport(&config, timeout)?;
         Ok(SmtpClientImpl {
             transport,
             from: config.from,
@@ -196,8 +248,10 @@ pub trait AsyncSmtpClient {
 /// The inner `AsyncSmtpTransport` is built once and pools connections, so a
 /// client should be constructed once and shared rather than rebuilt per send.
 pub struct AsyncSmtpClientImpl {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
-    from: String,
+    /// Replaced, with its pool, after a send that ran out of time.
+    transport: Mutex<AsyncSmtpTransport<Tokio1Executor>>,
+    config: SmtpConfig,
+    timeout: Duration,
 }
 
 impl AsyncSmtpClientImpl {
@@ -206,24 +260,36 @@ impl AsyncSmtpClientImpl {
     /// # Errors
     /// Returns an error if the relay hostname is unusable.
     pub fn new(config: SmtpConfig) -> Result<Self> {
-        let transport = build_async_transport(&config)?;
+        Self::with_timeout(config, SEND_TIMEOUT)
+    }
+
+    fn with_timeout(config: SmtpConfig, timeout: Duration) -> Result<Self> {
+        let transport = build_async_transport(&config, timeout)?;
         Ok(AsyncSmtpClientImpl {
-            transport,
-            from: config.from,
+            transport: Mutex::new(transport),
+            config,
+            timeout,
         })
     }
 }
 
 impl AsyncSmtpClient for AsyncSmtpClientImpl {
     async fn send_email(&self, email: Email) -> Result<()> {
-        let message = build_message(email, &self.from)?;
+        let message = build_message(email, &self.config.from)?;
+        let raw = message.formatted();
 
         let mut last_err = None;
         for attempt in 0..MAX_RETRIES {
-            match self.transport.send(message.clone()).await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    let err = Error::SmtpTransportError(e);
+            let transport = self.transport.lock().unwrap().clone();
+            let sent = send_bounded(&transport, message.envelope(), &raw, self.timeout).await;
+            let Some(sent) = sent else {
+                *self.transport.lock().unwrap() =
+                    build_async_transport(&self.config, self.timeout)?;
+                return Err(timed_out());
+            };
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(err) => {
                     if !is_retryable(&err) || attempt + 1 == MAX_RETRIES {
                         return Err(err);
                     }
@@ -247,10 +313,20 @@ impl AsyncSmtpClient for AsyncSmtpClientImpl {
 /// stays responsive and can apply its own backoff policy. Use
 /// [`AsyncSmtpClientImpl`] instead when one config serves every message.
 pub async fn send_email_with(config: &SmtpConfig, email: Email) -> Result<()> {
+    send_once(config, email, SEND_TIMEOUT).await
+}
+
+async fn send_once(config: &SmtpConfig, email: Email, timeout: Duration) -> Result<()> {
     let message = build_message(email, &config.from)?;
-    let transport = build_async_transport(config)?;
-    transport.send(message).await?;
-    Ok(())
+    let transport = build_async_transport(config, timeout)?;
+    send_bounded(
+        &transport,
+        message.envelope(),
+        &message.formatted(),
+        timeout,
+    )
+    .await
+    .unwrap_or_else(|| Err(timed_out()))
 }
 
 #[cfg(test)]
@@ -326,5 +402,134 @@ mod properties {
             }
         })
         .assert_passed();
+    }
+}
+
+/// Against a stand-in relay on localhost, for the answers a healthy one never
+/// gives.
+#[cfg(test)]
+mod relay {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// Shorter than the relay's [`LATE`], long enough for a busy machine.
+    const LIMIT: Duration = Duration::from_millis(400);
+    const LATE: Duration = Duration::from_millis(1200);
+
+    /// What the relay saw: connections, and complete messages.
+    #[derive(Default, Clone, Copy, Debug, PartialEq)]
+    struct Seen {
+        connections: u32,
+        messages: u32,
+    }
+
+    /// Answers `MAIL` with `mail`. `None`: accepts connections and never says
+    /// a word. The first message's receipt comes [`LATE`].
+    fn relay(mail: Option<&'static str>) -> (SmtpConfig, Arc<Mutex<Seen>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = SmtpConfig {
+            from: "Sender <from@example.com>".into(),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            user: "".into(),
+            password: "".into(),
+            security: SmtpSecurity::None,
+        };
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                record.lock().unwrap().connections += 1;
+                let record = record.clone();
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                    let Some(mail) = mail else {
+                        while let Some(Ok(_)) = lines.next() {}
+                        return;
+                    };
+                    let mut say = |text: &str| write!(socket, "{text}\r\n").is_ok();
+                    say("220 relay");
+                    while let Some(Ok(line)) = lines.next() {
+                        let answer = match line.get(..4) {
+                            Some("MAIL") => mail,
+                            Some("DATA") => {
+                                say("354 go on");
+                                while lines.next().unwrap().unwrap() != "." {}
+                                let first = {
+                                    let mut seen = record.lock().unwrap();
+                                    seen.messages += 1;
+                                    seen.messages == 1
+                                };
+                                if first {
+                                    std::thread::sleep(LATE);
+                                }
+                                "250 queued"
+                            }
+                            _ => "250 ok",
+                        };
+                        if !say(answer) {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (config, seen)
+    }
+
+    fn email() -> Email {
+        Email::builder("to@example.com".parse().unwrap())
+            .subject("Hi")
+            .body("<p>hi</p>")
+            .build()
+    }
+
+    fn async_client(config: SmtpConfig) -> AsyncSmtpClientImpl {
+        AsyncSmtpClientImpl::with_timeout(config, LIMIT).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_silent_relay_does_not_hold_a_send_forever() {
+        let (config, _) = relay(None);
+        let send = async {
+            let err = send_once(&config, email(), LIMIT).await.unwrap_err();
+            assert!(!err.is_permanent(), "{err}");
+            let client = async_client(config);
+            assert!(client.send_email(email()).await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .expect("the send never ended");
+    }
+
+    /// The relay took the message and was slow to say so: a second attempt
+    /// would be a second mail. The connection still owes a reply, so the next
+    /// message must not go over it.
+    #[tokio::test]
+    async fn a_late_receipt_is_neither_resent_nor_read_by_the_next_send() {
+        let (config, seen) = relay(Some("250 ok"));
+        let client = async_client(config);
+        assert!(client.send_email(email()).await.is_err());
+        assert_eq!(seen.lock().unwrap().messages, 1);
+        tokio::time::sleep(LATE).await;
+        client.send_email(email()).await.unwrap();
+        let expected = Seen {
+            connections: 2,
+            messages: 2,
+        };
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_late_receipt_is_not_resent_by_the_blocking_client() {
+        let (config, seen) = relay(Some("250 ok"));
+        let client = SmtpClientImpl::with_timeout(config, LIMIT).unwrap();
+        assert!(client.send_email(email()).is_err());
+        std::thread::sleep(LATE);
+        assert_eq!(seen.lock().unwrap().messages, 1);
     }
 }
