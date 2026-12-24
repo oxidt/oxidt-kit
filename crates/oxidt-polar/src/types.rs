@@ -67,7 +67,7 @@ pub struct PolarSubscription {
     /// Subscription status (trialing, active, canceled, past_due, etc.)
     pub status: String,
     /// When the trial period ends (ISO8601 timestamp)
-    #[serde(default)]
+    #[serde(default, alias = "trial_end")]
     pub trial_ends_at: Option<String>,
     /// When the current billing period ends (ISO8601 timestamp)
     #[serde(default)]
@@ -82,7 +82,7 @@ pub struct PolarSubscriptionListItem {
     /// Subscription status
     pub status: String,
     /// When the trial period ends
-    #[serde(default)]
+    #[serde(default, alias = "trial_end")]
     pub trial_ends_at: Option<String>,
 }
 
@@ -198,7 +198,7 @@ pub struct WebhookSubscription {
     /// Subscription status
     pub status: String,
     /// Trial end date
-    #[serde(default)]
+    #[serde(default, alias = "trial_end")]
     pub trial_ends_at: Option<String>,
     /// Current period end date
     #[serde(default)]
@@ -341,7 +341,7 @@ pub fn parse_polar_timestamp_to_ms(timestamp: &Option<String>) -> Option<i64> {
 
 /// Parse Polar status string to SubscriptionState.
 ///
-/// Unknown statuses default to Active with a warning log.
+/// Any other status becomes `Unknown` with a warning log.
 pub fn parse_polar_status(status: &str) -> SubscriptionState {
     match status {
         "trialing" => SubscriptionState::Trialing,
@@ -358,6 +358,24 @@ pub fn parse_polar_status(status: &str) -> SubscriptionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Polar names the field `trial_end`.
+    #[test]
+    fn trial_end_is_read_from_polar_payloads() {
+        let end = Some("2026-01-01T00:00:00Z".to_string());
+        let payload = serde_json::json!({
+            "id": "sub_1", "customer_id": "cust_1", "product_id": "prod_1",
+            "status": "trialing", "trial_end": end,
+            "metadata": {"reference_id": "user_1"},
+            "product": {"metadata": {"TIER": "Solo"}},
+        });
+        let sub: PolarSubscription = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(sub.trial_ends_at, end);
+        let item: PolarSubscriptionListItem = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(item.trial_ends_at, end);
+        let event: WebhookSubscription = serde_json::from_value(payload).unwrap();
+        assert_eq!(event.trial_ends_at, end);
+    }
 
     // ============================================================
     // Tests for parse_polar_timestamp_to_ms
