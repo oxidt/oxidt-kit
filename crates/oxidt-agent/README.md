@@ -176,14 +176,24 @@ record removes that protection. The host owns retention of arguments/results,
 and sweeping expired `pending` rows (indexed by `expires_at`). Ended requests have
 `finished_at`, except those whose last attempt crashed or timed out: they stay
 `queued`, so prune `queued` rows by `expires_at`, after which they never run.
+Delete such a row's job (`background_jobs.dedupe_key = 'oxidt-agent:' || id`) in the
+same transaction: a job left behind keeps a request that reuses the ID from running.
 
 Earlier versions left `finished_at` empty on requests a decision ended, so
-pruning by age misses them. Backfill them once:
+pruning by age misses them. Backfill them once, after the last old replica stopped:
 
 ```sql
 UPDATE agent_actions SET finished_at = COALESCE(reviewed_at, expires_at)
 WHERE finished_at IS NULL AND status IN ('rejected', 'expired', 'invalidated');
 ```
+
+### Upgrading
+
+Earlier versions could read a decimal number one bit off, and refused such a request.
+This version accepts it, so an old worker could still run the changed number: stop all
+old workers before new replicas take requests, unless the app already builds
+`serde_json` with `float_roundtrip`. Repeating such a request from before the upgrade
+can answer `conflict`; it never runs changed.
 
 This is transactional database execution, not a guarantee of exactly-once
 external delivery. There is no cancellation API or multi-step workflow engine.
