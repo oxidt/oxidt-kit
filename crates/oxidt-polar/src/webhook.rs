@@ -198,7 +198,8 @@ mod tests {
         // A blank secret normalizes to an empty HMAC key, which anyone can sign with.
         let body = b"{}";
         let ts = chrono::Utc::now().timestamp();
-        let sig = standardwebhooks::Webhook::new("whsec_")
+        // HMAC pads keys with zeros, so one zero byte signs like the empty key.
+        let sig = standardwebhooks::Webhook::new("whsec_AA==")
             .unwrap()
             .sign("msg_1", ts, body)
             .unwrap();
@@ -250,7 +251,7 @@ mod tests {
 
     #[test]
     fn verify_never_uses_an_empty_standard_key() {
-        let headers = signed_headers("whsec_", b"{}");
+        let headers = signed_headers("whsec_AA==", b"{}");
         assert!(verify_webhook("whsec_", &headers, b"{}").is_err());
     }
 

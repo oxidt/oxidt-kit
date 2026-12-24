@@ -294,20 +294,14 @@ impl PolarClient {
         customer_email: &str,
         user_id: &str,
     ) -> PolarResult<PolarCheckoutSession> {
-        // Look up existing customer to pass customer_id and check trial eligibility
-        let existing_customer = self
-            .get_customer_by_email(customer_email)
-            .await
-            .ok()
-            .flatten();
+        // Look up existing customer to pass customer_id and check trial eligibility.
+        // A failed lookup says nothing about past trials, so it ends the checkout.
+        let existing_customer = self.get_customer_by_email(customer_email).await?;
 
         let (customer_id, customer_email_opt, allow_trial) = match existing_customer {
             Some(customer) => {
                 // Check if customer has any subscription history (meaning they've used trial)
-                let has_subscriptions = self
-                    .customer_has_subscriptions(&customer.id)
-                    .await
-                    .unwrap_or(false);
+                let has_subscriptions = self.customer_has_subscriptions(&customer.id).await?;
 
                 tracing::info!(
                     "Found existing Polar customer {} for checkout, has_subscriptions={}, allow_trial={}",
@@ -535,6 +529,37 @@ mod tests {
         let client = PolarClient::new(test_config("http://unused"));
         assert!(!format!("{client:?}").contains("test_polar_token"));
         assert!(!format!("{:?}", test_config("http://unused")).contains("test_polar_token"));
+    }
+
+    /// Otherwise a returning subscriber gets a second trial.
+    #[tokio::test]
+    async fn a_failed_history_lookup_starts_no_checkout() {
+        for failing in ["/customers/", "/subscriptions/"] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(failing))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&mock_server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/customers/"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "items": [{"id": "cust_1", "email": "a@example.com"}]
+                })))
+                .mount(&mock_server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+
+            let result = PolarClient::new(test_config(&mock_server.uri()))
+                .create_redirect_checkout_session("prod_a", "a@example.com", "user_1")
+                .await;
+            assert!(matches!(result, Err(PolarError::Api { status: 500, .. })));
+        }
     }
 
     /// An ID must not reach another endpoint, such as revoking a subscription.
@@ -1141,9 +1166,10 @@ mod tests {
                 .mount(&mock_server)
                 .await;
 
-            // Mock checkout creation (should have allow_trial: true)
+            // Mock checkout creation (allow_trial: true)
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
+                .and(body_partial_json(serde_json::json!({"allow_trial": true})))
                 .and(bearer_token("test_polar_token"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_new",
@@ -1203,9 +1229,10 @@ mod tests {
                 .mount(&mock_server)
                 .await;
 
-            // Mock checkout creation (should have allow_trial: false)
+            // Mock checkout creation (allow_trial: false)
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
+                .and(body_partial_json(serde_json::json!({"allow_trial": false})))
                 .and(bearer_token("test_polar_token"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_456",
