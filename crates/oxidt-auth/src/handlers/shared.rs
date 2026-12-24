@@ -143,12 +143,13 @@ pub(super) async fn lookup_or_admit_user(
     }
 
     // Try to find by email when migrating between identity providers. The
-    // emailed-code login stores addresses in lowercase and stores compare them
-    // exactly, so look for that form first, then for the identity provider's
-    // own spelling, which earlier releases stored.
-    let email = info.email.trim().to_lowercase();
+    // identity provider's own spelling first: earlier releases stored it and
+    // looked for nothing else, so where both rows exist it keeps its account.
+    // Then lowercase, as the emailed-code login stores addresses. ASCII only:
+    // `to_lowercase` also turns the Kelvin sign into `k`, another mailbox.
+    let email = info.email.trim().to_ascii_lowercase();
     let mut user_by_email = None;
-    for spelling in [email.as_str(), info.email.as_str()] {
+    for spelling in [info.email.as_str(), email.as_str()] {
         user_by_email = auth_state
             .user_store
             .get_user_by_email(spelling)
@@ -405,6 +406,8 @@ pub(super) mod tests {
     pub(in crate::handlers) struct OneUserStore {
         pub(in crate::handlers) by_sub: Option<AuthUser>,
         pub(in crate::handlers) by_email: Option<AuthUser>,
+        /// More accounts to find by email.
+        pub(in crate::handlers) also_by_email: Vec<AuthUser>,
         pub(in crate::handlers) sub_updates: Mutex<Vec<(String, String)>>,
         pub(in crate::handlers) created: Mutex<Vec<NewAuthUser>>,
         pub(in crate::handlers) invited: bool,
@@ -428,7 +431,8 @@ pub(super) mod tests {
                 .or_else(|| self.by_sub_once.lock().unwrap().take()))
         }
         async fn get_user_by_email(&self, email: &str) -> AuthResult<Option<AuthUser>> {
-            Ok(self.by_email.clone().filter(|u| u.email == email))
+            let mut users = self.by_email.iter().chain(&self.also_by_email);
+            Ok(users.find(|u| u.email == email).cloned())
         }
         #[cfg(feature = "local-login")]
         async fn get_user_by_id(&self, _id: &str) -> AuthResult<Option<AuthUser>> {
@@ -621,6 +625,40 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(store.created.lock().unwrap()[0].email, "victim@example.com");
+    }
+
+    #[tokio::test]
+    async fn an_idp_address_prefers_the_account_with_its_exact_spelling() {
+        let spelled = |id: &str, email: &str| AuthUser {
+            id: id.to_string(),
+            email: email.to_string(),
+            ..victim()
+        };
+        for (address, expected) in [
+            ("Victim@Example.com", "as-spelled"),
+            ("victim@example.com", "lowercase"),
+            // No row of its own, so the lowercase one.
+            ("VICTIM@example.com", "lowercase"),
+            // A Kelvin sign is not a `k`: a new account.
+            ("\u{212a}@example.com", "new"),
+        ] {
+            let store = Arc::new(OneUserStore {
+                by_email: Some(spelled("lowercase", "victim@example.com")),
+                also_by_email: vec![
+                    spelled("as-spelled", "Victim@Example.com"),
+                    spelled("k", "k@example.com"),
+                ],
+                ..Default::default()
+            });
+            let info = AuthUserInfo {
+                email: address.to_string(),
+                ..login_as("fk|victim", true)
+            };
+            let user = lookup_or_admit_user(&state(store), &info, true, None)
+                .await
+                .unwrap();
+            assert_eq!(user.id, expected, "{address}");
+        }
     }
 
     #[tokio::test]

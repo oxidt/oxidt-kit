@@ -556,6 +556,13 @@ then the IdP must mark the email `email_verified`: an unverified match is
 refused rather than migrated or duplicated. Email-OTP logins count as verified
 by construction.
 
+**Store email addresses in lowercase.** New accounts arrive that way, but older
+releases stored an identity provider's address as it was spelled. The crate
+looks for the exact spelling, then for the lowercase one, so `Ann@example.com`
+in your store is not found by a login as `ann@example.com`, which can then
+create a second account. Lowercase the old rows (settle duplicates first), or
+compare case-insensitively in `get_user_by_email`, exact match first.
+
 **`trust_proxy_headers` defaults to `false`.** Only turn it on behind a reverse
 proxy you control; otherwise a client can spoof `X-Forwarded-For` and get a
 fresh quota per request.
