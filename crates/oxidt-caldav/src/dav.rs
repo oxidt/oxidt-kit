@@ -23,6 +23,9 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 /// it busy for a minute or fill gigabytes.
 const MAX_ATTRIBUTES: usize = 64;
 const MAX_PREFIXES: usize = 64;
+/// The most bytes a prefix's namespace name may have. The parser compares the
+/// names for each pair of an element's attributes.
+const MAX_NAMESPACE: usize = 1024;
 const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 const APPLE: &str = "http://apple.com/ns/ical/";
@@ -440,9 +443,9 @@ fn text_of(node: roxmltree::Node) -> String {
         .collect()
 }
 
-/// Whether `xml` stays within [`MAX_ATTRIBUTES`] and [`MAX_PREFIXES`]. Reads
-/// tags the way the parser does; where the two could part, the document is
-/// malformed and the parser stops there.
+/// Whether `xml` stays within [`MAX_ATTRIBUTES`], [`MAX_PREFIXES`] and
+/// [`MAX_NAMESPACE`]. Reads tags the way the parser does; where the two could
+/// part, the document is malformed and the parser stops there.
 fn within_limits(xml: &str) -> bool {
     // The prefixes in scope, and how many there were outside each open element.
     let (mut prefixes, mut open_elements) = (Vec::new(), Vec::new());
@@ -459,13 +462,19 @@ fn within_limits(xml: &str) -> bool {
         }
         let outside = prefixes.len();
         let (mut quote, mut attributes) = (None, 0);
+        let (mut declares, mut value) = (false, 0);
         for (at, c) in markup.char_indices() {
             match (quote, c) {
                 // Never inside a tag, quoted or not: the parser stops here.
                 (_, '<') => return true,
-                (Some(open), _) if open == c => quote = None,
+                (Some(open), _) if open == c => {
+                    if declares && at - value > MAX_NAMESPACE {
+                        return false;
+                    }
+                    quote = None;
+                }
                 (Some(_), _) => {}
-                (None, '"' | '\'') => quote = Some(c),
+                (None, '"' | '\'') => (quote, value) = (Some(c), at + 1),
                 (None, '=') => {
                     attributes += 1;
                     let name = markup[..at]
@@ -473,7 +482,8 @@ fn within_limits(xml: &str) -> bool {
                         .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
                         .next()
                         .unwrap_or_default();
-                    if name.starts_with("xmlns:") && !prefixes.contains(&name) {
+                    declares = name.starts_with("xmlns:");
+                    if declares && !prefixes.contains(&name) {
                         prefixes.push(name);
                     }
                     if attributes > MAX_ATTRIBUTES || prefixes.len() > MAX_PREFIXES {
@@ -652,6 +662,8 @@ mod tests {
             // Prefixes spread over nested elements, `=` spaced out, and a `/>`
             // inside a value; closed siblings give none of them back.
             format!("<a>{}</a>", many(65, "<b xmlns:n# = \"u/>\"><c/><c></c>")),
+            // Few attributes, but long names to compare for each pair.
+            format!("<a xmlns:n='{}'/>", "u".repeat(1025)),
             // Things that look like the start of a value or of a tag's end.
             format!("<a><!-- ' --><b {}/></a>", many(65, "a#='' ")),
             format!("<a><!--> <x y=' --><b {}/></a>", many(65, "a#='' ")),
