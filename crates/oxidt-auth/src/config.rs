@@ -31,6 +31,9 @@ pub struct AuthConfig {
     pub base_url: String,
     /// Whether auth rate limiting may trust X-Forwarded-For, X-Real-IP, and
     /// Forwarded headers from an upstream reverse proxy.
+    /// `X-Forwarded-For` is read first, so the proxy must append to it or
+    /// overwrite it: one that sets only `X-Real-IP` and passes the client's
+    /// `X-Forwarded-For` through lets the client choose its rate-limit key.
     pub trust_proxy_headers: bool,
 
     // ── SSO (browser-redirect login) ──────────────────────────────

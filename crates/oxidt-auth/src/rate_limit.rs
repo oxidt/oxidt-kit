@@ -69,10 +69,19 @@ impl AuthRateLimiter {
 /// always the **last** entry — the one appended by the trusted proxy directly in front of us.
 /// Everything before it arrived inside the client's own request; taking the first entry would
 /// let a client mint a fresh rate-limit bucket per request with `X-Forwarded-For: <random>`,
-/// which on these routes means unlimited OTP and CAPTCHA attempts.
+/// which on these routes means unlimited OTP and CAPTCHA attempts. The same goes for a header
+/// that arrives on several lines: a proxy may add its own line after the client's (HAProxy does).
 fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
+    let last_line = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+    };
+
     // X-Forwarded-For: client, proxy1, proxy2 — the rightmost is what our proxy appended.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+    if let Some(xff) = last_line("x-forwarded-for")
         && let Some(last) = xff.split(',').next_back()
         && let Some(ip) = parse_ip(last)
     {
@@ -80,7 +89,7 @@ fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
     }
 
     // X-Real-IP: single IP, set (not appended) by the proxy itself.
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+    if let Some(real_ip) = last_line("x-real-ip")
         && let Some(ip) = parse_ip(real_ip)
     {
         return Some(ip);
@@ -88,7 +97,7 @@ fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
 
     // Forwarded: for=192.0.2.60;proto=http, for=203.0.113.43 — elements are comma-separated,
     // one per hop in order, so the trustworthy element is again the last.
-    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok())
+    if let Some(fwd) = last_line("forwarded")
         && let Some(element) = fwd.split(',').next_back()
     {
         for part in element.split(';') {
@@ -283,5 +292,24 @@ mod tests {
             forwarded_client_ip(&headers),
             Some("198.51.100.9".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn a_proxy_that_adds_its_own_header_line_is_believed_over_the_clients() {
+        // HAProxy's `option forwardfor` adds a second line after the client's.
+        for (name, client, proxy) in [
+            ("x-forwarded-for", "1.2.3.4", "198.51.100.9"),
+            ("x-real-ip", "1.2.3.4", "198.51.100.9"),
+            ("forwarded", "for=1.2.3.4", "for=198.51.100.9"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(name, client.parse().unwrap());
+            headers.append(name, proxy.parse().unwrap());
+            assert_eq!(
+                forwarded_client_ip(&headers),
+                Some("198.51.100.9".parse().unwrap()),
+                "{name}"
+            );
+        }
     }
 }
