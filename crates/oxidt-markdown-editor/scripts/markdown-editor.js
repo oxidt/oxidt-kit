@@ -778,15 +778,19 @@ export function mountEditor(textarea, host) {
     const focus = event => { event.preventDefault(); view.focus(); };
     textarea.addEventListener("invalid", focus);
     labels.forEach(label => label.addEventListener("click", focus));
+    // Offsets count a line break as one character, as `textarea.value` does.
+    const breaks = text => text.replace(/\r\n?/g, "\n");
     const api = {
         setValue(value, notify = true) {
+            value = breaks(value);
             notifying = notify;
             try {
                 if (value !== view.state.doc.toString()) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value }, annotations: isolateHistory.of("full") });
             } finally { notifying = true; }
         },
         insert(at, text) {
-            if (locked()) return false;
+            if (locked() || at < 0 || at > view.state.doc.length) return false;
+            text = breaks(text);
             const before = view.state.doc;
             view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, scrollIntoView: true, userEvent: "input.paste", annotations: isolateHistory.of("full") });
             view.focus();
@@ -794,6 +798,7 @@ export function mountEditor(textarea, host) {
         },
         replace(from, to, text) {
             if (locked() || from < 0 || to < from || to > view.state.doc.length) return false;
+            text = breaks(text);
             const length = view.state.doc.length - (to - from) + text.length;
             if (textarea.maxLength >= 0 && length > textarea.maxLength && length > view.state.doc.length) return false;
             view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true, userEvent: "input", annotations: isolateHistory.of("full") });

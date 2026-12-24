@@ -611,3 +611,17 @@ test('checkboxes follow the field being disabled and enabled', async ({ page }) 
     await box.click();
     await expect(source(page)).toHaveValue('- [x] Task\n\nEnd');
 });
+
+test('text with CRLF line ends is inserted and an offset outside the text is refused', async ({ page }) => {
+    const run = (method, ...args) => page.locator('oxidt-markdown-editor').evaluate((el, [method, args]) => el.editor[method](...args), [method, args]);
+    await run('setValue', 'ab', false);
+    expect(await run('insert', 2, '\r\nc')).toBe(true);
+    await expect(source(page)).toHaveValue('ab\nc');
+    expect(await run('replace', 0, 4, 'x\r\ny\r\n')).toBe(true);
+    await expect(source(page)).toHaveValue('x\ny\n');
+    expect(await run('insert', 99, 'z')).toBe(false);
+    expect(await run('insert', -1, 'z')).toBe(false);
+    const inputs = await page.evaluate(() => window.inputs);
+    await run('setValue', 'x\r\ny\r\n');
+    expect(await page.evaluate(() => window.inputs)).toBe(inputs);
+});

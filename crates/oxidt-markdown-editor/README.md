@@ -208,8 +208,8 @@ editor.show(true);                   // show and focus
 ```
 
 The API is absent until the module loads; retain the textarea fallback.
-`insert` and `replace` return `false` when the field is disabled, readonly, or the text
-would exceed `maxlength`. `positionAt(event)` maps a drop's client coordinates
+`insert` and `replace` return `false` when the field is disabled, readonly, the offset is
+outside the text, or the text would exceed `maxlength`. `positionAt(event)` maps a drop's client coordinates
 to a document offset. Native `required`, `maxlength`, `disabled` (including a
 disabled fieldset), `readonly`, `placeholder`, labels and form reset are
 supported; `aria-invalid` and `aria-describedby` carry over to the editor. Server validation remains the application's responsibility.
