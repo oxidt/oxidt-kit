@@ -658,8 +658,11 @@ pub fn LocalLoginPage(
                         class: "space-y-4",
                         fieldset {
                             class: "fieldset",
-                            label { class: "fieldset-label", {crate::locale::tr("Email address")} }
+                            label { class: "fieldset-label", r#for: "oxidt-login-email",
+                                {crate::locale::tr("Email address")}
+                            }
                             input {
+                                id: "oxidt-login-email",
                                 r#type: "email",
                                 class: if email_error().is_some() {
                                     "input input-bordered w-full input-error"
@@ -682,7 +685,9 @@ pub fn LocalLoginPage(
                             // Field-level validation, inline — never the
                             // top-of-card banner (that's for auth errors).
                             if let Some(err) = email_error() {
-                                p { class: "text-xs text-error mt-1.5 animate-alert-in", {crate::locale::tr(&err)} }
+                                p { class: "text-xs text-error mt-1.5 animate-alert-in", role: "alert",
+                                    {crate::locale::tr(&err)}
+                                }
                             }
                         }
 
@@ -900,8 +905,11 @@ pub fn LocalLoginPage(
                             class: "space-y-4",
                             fieldset {
                                 class: "fieldset",
-                                label { class: "fieldset-label", {crate::locale::tr("Password")} }
+                                label { class: "fieldset-label", r#for: "oxidt-login-password",
+                                    {crate::locale::tr("Password")}
+                                }
                                 input {
+                                    id: "oxidt-login-password",
                                     r#type: "password",
                                     class: "input input-bordered w-full",
                                     placeholder: "••••••••",
@@ -957,8 +965,11 @@ pub fn LocalLoginPage(
                             class: "space-y-4",
                             fieldset {
                                 class: "fieldset",
-                                label { class: "fieldset-label", {crate::locale::tr("Verification code")} }
+                                label { class: "fieldset-label", r#for: "oxidt-login-otp",
+                                    {crate::locale::tr("Verification code")}
+                                }
                                 input {
+                                    id: "oxidt-login-otp",
                                     r#type: "text",
                                     class: "input input-bordered w-full text-center text-xl tracking-widest",
                                     placeholder: "000000",
@@ -1033,7 +1044,9 @@ pub fn LocalLoginPage(
     let inner = rsx!(
         // Success display — soft tinted, animated in (no solid block).
         if let Some(msg) = success_msg() {
-            div { class: "animate-alert-in flex items-start gap-2.5 rounded-xl border border-success/25 bg-success/10 px-4 py-3 text-sm text-success mb-4",
+            div {
+                class: "animate-alert-in flex items-start gap-2.5 rounded-xl border border-success/25 bg-success/10 px-4 py-3 text-sm text-success mb-4",
+                role: "status",
                 svg {
                     xmlns: "http://www.w3.org/2000/svg",
                     class: "stroke-current shrink-0 h-5 w-5 mt-px",
@@ -1053,7 +1066,9 @@ pub fn LocalLoginPage(
         // Error display — reserved for auth/server errors (field
         // validation renders inline under its input instead).
         if let Some(err) = error_msg() {
-            div { class: "animate-alert-in flex items-start gap-2.5 rounded-xl border border-error/25 bg-error/10 px-4 py-3 text-sm text-error mb-4",
+            div {
+                class: "animate-alert-in flex items-start gap-2.5 rounded-xl border border-error/25 bg-error/10 px-4 py-3 text-sm text-error mb-4",
+                role: "alert",
                 svg {
                     xmlns: "http://www.w3.org/2000/svg",
                     class: "stroke-current shrink-0 h-5 w-5 mt-px",
