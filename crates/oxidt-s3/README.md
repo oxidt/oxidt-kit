@@ -79,8 +79,9 @@ Classified by cause, not by operation:
 - `InvalidConfig`, `InvalidArgument` — caught before any request goes out.
 
 `Error::is_transient()` is true for transport errors, 5xx and 429. Every
-request is already retried three times on those with 200 ms / 400 ms backoff;
-all operations are idempotent, so that is safe.
+request already gets three attempts on those with 200 ms / 400 ms backoff; all
+operations are idempotent, so that is safe. Only an upload over 1 MiB that ran
+out of time gets no second attempt.
 
 ## Why not rust-s3 or aws-sdk-s3
 

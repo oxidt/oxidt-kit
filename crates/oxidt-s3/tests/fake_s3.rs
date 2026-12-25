@@ -89,6 +89,25 @@ async fn an_upload_slower_than_the_read_timeout_completes() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+/// One stalled connection must not fail a small request.
+#[tokio::test]
+async fn only_a_large_upload_that_ran_out_of_time_is_not_repeated() {
+    let (client, _) = fake(Duration::from_secs(60), Duration::from_millis(100), |_| {
+        response("200 OK", "")
+    })
+    .await;
+    // The pauses between three attempts take 600 ms.
+    let started = std::time::Instant::now();
+    let small = client.put("a", vec![b'x'; 1], PutOptions::default());
+    assert!(small.await.is_err());
+    assert!(started.elapsed() > Duration::from_millis(800), "no retry");
+
+    // 100 ms, and 8 s for its size at the slowest rate: three would take 24 s.
+    let large = client.put("b", vec![b'x'; (1 << 20) + 1], PutOptions::default());
+    let once = tokio::time::timeout(Duration::from_secs(15), large);
+    assert!(once.await.expect("it was repeated").is_err());
+}
+
 #[tokio::test]
 async fn an_empty_object_is_sent_with_its_length() {
     let (client, seen) = answering(|_| response("200 OK", "")).await;

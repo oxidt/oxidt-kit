@@ -22,6 +22,8 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const MAX_PRESIGN: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `DeleteObjects` takes at most 1000 keys per request.
 const DELETE_BATCH: usize = 1000;
+/// An upload over this size that ran out of time is not repeated: it had plenty.
+const MAX_REPEATED_UPLOAD: usize = 1024 * 1024;
 /// The slowest upload, in bytes per second, that is still given time.
 const MIN_UPLOAD_RATE: f64 = 128.0 * 1024.0;
 
@@ -431,8 +433,7 @@ impl S3Client {
 
             let result = req.headers(signed).send().await;
             let retryable = match &result {
-                // An upload that ran out of time had plenty of it.
-                Err(e) => body.is_empty() || !e.is_timeout() || e.is_connect(),
+                Err(e) => body.len() <= MAX_REPEATED_UPLOAD || !e.is_timeout() || e.is_connect(),
                 Ok(resp) => {
                     resp.status().is_server_error()
                         || resp.status() == StatusCode::TOO_MANY_REQUESTS

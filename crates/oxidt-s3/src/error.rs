@@ -50,8 +50,9 @@ impl Error {
     /// same trouble reported inside a 200 (`copy`, `delete_many`), be it for one
     /// key of a batch.
     ///
-    /// The client already retries all but the last up to three times per
-    /// call, so a `true` here means three attempts failed.
+    /// The client already makes up to three attempts per call for all but the
+    /// last, so a `true` here means they failed. An upload over 1 MiB that ran
+    /// out of time gets only one.
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Transport(_) => true,
