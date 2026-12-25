@@ -377,7 +377,12 @@ impl JwksCache {
         let header = jsonwebtoken::decode_header(token).map_err(|_| JwtError::InvalidToken)?;
         let kid = header.kid.as_deref().ok_or(JwtError::MissingKid)?;
 
-        let (jwks_url, issuers) = match self.oidc_endpoints().await? {
+        let mut endpoints = self.oidc_endpoints().await;
+        if endpoints.is_err() && refresh_floor.is_some() {
+            tokio::time::sleep(LOGOUT_JWKS_RETRY_PAUSE).await;
+            endpoints = self.oidc_endpoints().await;
+        }
+        let (jwks_url, issuers) = match endpoints? {
             Some(endpoints) => (endpoints.jwks_uri.as_str(), vec![endpoints.issuer.as_str()]),
             None => (
                 self.jwks_url.as_str(),

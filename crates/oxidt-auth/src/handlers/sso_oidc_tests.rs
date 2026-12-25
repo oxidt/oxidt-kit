@@ -1063,6 +1063,44 @@ async fn a_burst_of_logout_tokens_fetches_the_keys_once() {
     assert!(burst(&cold, &token).await.iter().all(Result::is_ok));
 }
 
+/// The first logout after a start needs the discovery document too.
+#[tokio::test]
+async fn one_failed_discovery_read_loses_no_logout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let base = issuer.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move {
+                if !failed.swap(true, Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::BAD_GATEWAY);
+                }
+                Ok(axum::Json(json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "jwks_uri": format!("{base}/jwks"),
+                })))
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|| async {
+                axum::Json(json!({ "keys": [{
+                    "kty": "RSA", "alg": "RS256", "use": "sig", "kid": KID, "n": MODULUS, "e": "AQAB",
+                }]}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let token = sign_logout(&logout_claims(&issuer, "idp-1"));
+    let cache = JwksCache::oidc(&issuer, CLIENT_ID);
+    assert!(cache.validate_logout_token(&token).await.is_ok());
+}
+
 #[tokio::test]
 async fn an_app_that_does_not_record_logouts_answers_501() {
     let issuer = mock_issuer(None).await;
