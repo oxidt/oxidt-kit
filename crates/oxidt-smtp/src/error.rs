@@ -35,6 +35,21 @@ impl Error {
         }
     }
 
+    /// Whether the relay answered with a 5xx, whoever is at fault. The same
+    /// message meets the same answer until it or our settings change, so a queue
+    /// must not hold others back for it. [`is_permanent`](Self::is_permanent)
+    /// tells whether to drop the recipient too.
+    pub fn is_refused(&self) -> bool {
+        match self {
+            Error::SmtpTransportError(e) => e.is_permanent(),
+            Error::LettreError(lettre::error::Error::Io(e)) => e
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<SmtpError>())
+                .is_some_and(SmtpError::is_permanent),
+            _ => false,
+        }
+    }
+
     /// Whether the relay may have accepted the message: the connection broke or
     /// timed out while the message went out or before the relay answered it.
     /// Sending it again can deliver it twice, so do not retry it automatically.
@@ -61,8 +76,8 @@ impl DeliveryUnknown {
 fn refuses_us(e: &SmtpError) -> bool {
     let code = enhanced_code(e);
     matches!(e.status().map(u16::from), Some(530 | 534 | 535 | 538))
-        // The sender's mailbox and domain, and a sending limit.
-        || matches!(code.as_str(), "5.1.7" | "5.1.8" | "5.4.5")
+        // The sender's mailbox and domain, and sending limits.
+        || matches!(code.as_str(), "5.1.7" | "5.1.8" | "5.1.90" | "5.4.5")
         || code.starts_with("5.7.")
 }
 

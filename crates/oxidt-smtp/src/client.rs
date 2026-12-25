@@ -142,12 +142,24 @@ impl Relay {
     }
 
     async fn connect(&self) -> core::result::Result<AsyncSmtpConnection, SmtpError> {
+        let found = tokio::net::lookup_host(self.address()).await;
+        let count = found.map_or(1, |addresses| addresses.count());
+        self.connect_to(self.address(), count).await
+    }
+
+    /// lettre tries the addresses in turn, each for the timeout given to it.
+    /// Dead ones must leave time for the next, and for the message.
+    async fn connect_to(
+        &self,
+        address: impl tokio::net::ToSocketAddrs,
+        count: usize,
+    ) -> core::result::Result<AsyncSmtpConnection, SmtpError> {
         let hello = ClientId::default();
         let tls = self.implicit_tls().cloned();
-        // Per address of the host: a dead first one must leave time for the next.
-        let timeout = Some(self.timeout / 4);
+        let all = self.timeout.mul_f64(0.75);
+        let timeout = Some((self.timeout / 4).min(all.div_f64(count.max(1) as f64)));
         let mut conn =
-            AsyncSmtpConnection::connect_tokio1(self.address(), timeout, &hello, tls, None).await?;
+            AsyncSmtpConnection::connect_tokio1(address, timeout, &hello, tls, None).await?;
         if let Some(tls) = &self.tls {
             if self.config.security == SmtpSecurity::StartTls {
                 conn.starttls(tls.clone(), &hello).await?;
@@ -200,7 +212,7 @@ impl Relay {
         for to in envelope.to() {
             conn.command(Rcpt::new(to.clone(), vec![])).await?;
         }
-        conn.command(Data).await?;
+        conn.command(Data).await.map_err(message_refused)?;
         *sending = true;
         conn.message(raw).await.map_err(after_message)?;
         Ok(conn)
@@ -214,7 +226,7 @@ impl Relay {
         for to in envelope.to() {
             conn.command(Rcpt::new(to.clone(), vec![]))?;
         }
-        conn.command(Data)?;
+        conn.command(Data).map_err(message_refused)?;
         conn.message(raw).map_err(after_message)?;
         let _ = conn.set_timeout(Some(QUIT_TIMEOUT));
         let _ = conn.quit();
@@ -261,16 +273,23 @@ fn before_recipient(e: SmtpError) -> Error {
     }
 }
 
-/// Without the relay's answer nobody knows whether it took the message. A
-/// refusal is about the message or us (spam, size, quota, an unverified sender)
-/// unless its code names the recipient: `RCPT` was accepted.
-fn after_message(e: SmtpError) -> Error {
-    if e.status().is_none() {
-        DeliveryUnknown::error(e)
-    } else if e.is_permanent() && !enhanced_code(&e).starts_with("5.1.") {
+/// `RCPT` was accepted: a refusal after it is about the message or us (spam,
+/// size, quota, an unverified sender) unless its code names the recipient.
+fn message_refused(e: SmtpError) -> Error {
+    let code = enhanced_code(&e);
+    if e.is_permanent() && !code.starts_with("5.1.") && code != "5.2.1" {
         lettre::error::Error::Io(io::Error::other(e)).into()
     } else {
         e.into()
+    }
+}
+
+/// Without the relay's answer nobody knows whether it took the message.
+fn after_message(e: SmtpError) -> Error {
+    if e.status().is_some() {
+        message_refused(e)
+    } else {
+        DeliveryUnknown::error(e)
     }
 }
 
@@ -525,6 +544,7 @@ mod relay {
     struct Answers {
         mail: &'static str,
         rcpt: &'static str,
+        data: &'static str,
         /// Comes [`LATE`]. `None`: hangs up instead.
         first_message: Option<&'static str>,
         next_messages: &'static str,
@@ -533,6 +553,7 @@ mod relay {
     const HEALTHY: Answers = Answers {
         mail: "250 ok",
         rcpt: "250 ok",
+        data: "354 go on",
         first_message: Some("250 queued"),
         next_messages: "250 queued",
     };
@@ -567,8 +588,9 @@ mod relay {
                         let answer = match line.get(..4) {
                             Some("MAIL") => answers.mail,
                             Some("RCPT") => answers.rcpt,
+                            Some("DATA") if !answers.data.starts_with("354") => answers.data,
                             Some("DATA") => {
-                                say("354 go on");
+                                say(answers.data);
                                 while lines.next().unwrap().unwrap() != "." {}
                                 let first = {
                                     let mut seen = record.lock().unwrap();
@@ -606,6 +628,21 @@ mod relay {
 
     fn async_client(config: SmtpConfig) -> AsyncSmtpClientImpl {
         AsyncSmtpClientImpl::with_timeout(config, LIMIT).unwrap()
+    }
+
+    /// 192.0.2.0/24 is reserved for documentation: nothing answers there.
+    #[tokio::test]
+    async fn dead_addresses_leave_time_for_the_one_that_answers() {
+        let (config, _) = relay(Some(HEALTHY));
+        let mut addresses: Vec<std::net::SocketAddr> =
+            (1..8).map(|n| ([192, 0, 2, n], 25).into()).collect();
+        addresses.push(([127, 0, 0, 1], config.port).into());
+        let relay = Relay::new(config, Duration::from_secs(4)).unwrap();
+        let connect = relay.connect_to(&addresses[..], addresses.len());
+        tokio::time::timeout(relay.timeout, connect)
+            .await
+            .expect("the dead addresses took all the time")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -698,6 +735,7 @@ mod relay {
     async fn only_a_refused_recipient_is_permanent() {
         let sender = |mail| Answers { mail, ..HEALTHY };
         let recipient = |rcpt| Answers { rcpt, ..HEALTHY };
+        let data = |data| Answers { data, ..HEALTHY };
         let message = |answer| Answers {
             first_message: Some(answer),
             next_messages: answer,
@@ -723,16 +761,20 @@ mod relay {
             (message("554 Email address is not verified"), false),
             (message("552 5.3.4 Message too big"), false),
             (message("550 5.1.1 User unknown"), true),
+            (message("550 5.2.1 Mailbox disabled"), true),
+            (message("550 5.1.90 Daily recipient limit exceeded"), false),
+            (data("550 Daily sending quota exceeded"), false),
             (sender("530 authentication required"), false),
             (sender("535 bad credentials"), false),
         ] {
             let answer = format!(
-                "{} / {} / {}",
-                answers.mail, answers.rcpt, answers.next_messages
+                "{} / {} / {} / {}",
+                answers.mail, answers.rcpt, answers.data, answers.next_messages
             );
             let (config, _) = relay(Some(answers));
             let err = send_once(&config, email(), limit).await.unwrap_err();
             assert_eq!(err.is_permanent(), permanent, "{answer}");
+            assert_eq!(err.is_refused(), !answer.contains("450"), "{answer}");
             assert!(!err.is_delivery_unknown(), "{answer}");
 
             let sent = tokio::task::spawn_blocking(move || {

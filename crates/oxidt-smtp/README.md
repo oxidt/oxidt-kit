@@ -79,6 +79,8 @@ Gmail/Yahoo bulk-sender rules. Leave it unset for transactional 1:1 mail.
 later). A relay that refuses your credentials (530, 534, 535, 538), your sender
 address, the complete message (spam, size, quota) or the mail by policy (5.7.x),
 or an invalid `from`, is not permanent: no recipient is at fault.
+`Error::is_refused()` is true for any 5xx. A message it is true for will be
+refused again: do not let a queue wait for it.
 
 `Error::is_delivery_unknown()` is true when the relay got the message but its
 answer never came. It may have been delivered: do not send it again
@@ -86,7 +88,7 @@ automatically. The same goes for an async send you cancel.
 
 Every async attempt is bounded
 by 20s plus the message's size at 128 KiB/s, and each address of the relay by 5s
-to connect; the blocking client applies the 20s
+to connect, less from the fourth address on; the blocking client applies the 20s
 to each read and write.
 
 ## Tests
