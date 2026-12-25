@@ -4,7 +4,7 @@
 ///
 /// This struct decouples Polar configuration from any application-specific
 /// state, making it easier to test and reuse the client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PolarConfig {
     /// Polar API base URL (e.g., "https://api.polar.sh/v1")
     pub api_url: String,
@@ -20,6 +20,17 @@ pub struct PolarConfig {
 
     /// Product ID for Solo Yearly plan
     pub solo_yearly_product_id: String,
+}
+
+impl std::fmt::Debug for PolarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolarConfig")
+            .field("api_url", &self.api_url)
+            .field("base_url", &self.base_url)
+            .field("solo_monthly_product_id", &self.solo_monthly_product_id)
+            .field("solo_yearly_product_id", &self.solo_yearly_product_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PolarConfig {

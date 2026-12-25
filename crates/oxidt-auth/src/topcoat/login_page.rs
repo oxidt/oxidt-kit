@@ -83,6 +83,7 @@ pub async fn local_login_page(
                     <fieldset class="contents" disabled=(true)>
                         <div
                             data-alert="success"
+                            role="status"
                             hidden=(true)
                             class="animate-alert-in flex items-start gap-2.5 rounded-xl border border-success/25 bg-success/10 px-4 py-3 text-sm text-success mb-4"
                         >
@@ -95,6 +96,7 @@ pub async fn local_login_page(
                         </div>
                         <div
                             data-alert="error"
+                            role="alert"
                             hidden=(true)
                             class="animate-alert-in flex items-start gap-2.5 rounded-xl border border-error/25 bg-error/10 px-4 py-3 text-sm text-error mb-4"
                         >
@@ -127,6 +129,7 @@ pub async fn local_login_page(
                                     >
                                     <p
                                         data-email-error=""
+                                        role="alert"
                                         hidden=(true)
                                         class="text-xs text-error mt-1.5 animate-alert-in"
                                     ></p>

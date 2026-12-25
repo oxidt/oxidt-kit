@@ -423,6 +423,42 @@ fn a_jti_is_accepted_once_per_issuer() {
     assert!(block_on(verify(&fresh, &regs, &opts(), &guard)).is_ok());
 }
 
+/// Notes how long it was told to keep the record.
+#[derive(Default)]
+struct KeepUntil(std::sync::Mutex<Option<i64>>);
+
+impl ReplayGuard for KeepUntil {
+    fn check_and_store(
+        &self,
+        _issuer: &str,
+        _jti: &str,
+        keep_until: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        *self.0.lock().unwrap() = Some(keep_until);
+        std::future::ready(Ok(true))
+    }
+}
+
+/// A store drops the record at `keep_until`: a grant still accepted then
+/// could be used twice.
+#[test]
+fn a_used_grant_is_remembered_until_it_can_no_longer_be_accepted() {
+    let key = SigningKey::generate().unwrap();
+    let regs = [registration(&key, ISSUER, Some("acme"), true)];
+    let grant = mint(&key, params()).unwrap();
+    let guard = KeepUntil::default();
+    let mut opts = opts();
+    block_on(verify(&grant, &regs, &opts, &guard)).unwrap();
+    let keep_until = guard.0.lock().unwrap().unwrap();
+    opts.now = keep_until - 1;
+    assert!(block_on(verify(&grant, &regs, &opts, &guard)).is_ok());
+    opts.now = keep_until;
+    assert_eq!(
+        block_on(verify(&grant, &regs, &opts, &guard)).unwrap_err(),
+        Error::Expired
+    );
+}
+
 #[test]
 fn keys_come_only_from_the_matched_registration() {
     let key = SigningKey::generate().unwrap();

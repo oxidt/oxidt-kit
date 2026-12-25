@@ -141,6 +141,7 @@ mod login_page {
             );
         }
         assert!(html.contains("data-redirect=\"/home\""));
+        assert!(html.contains("role=\"alert\""), "errors are announced");
         assert!(html.contains("<script>// Drives the Topcoat"));
         assert!(html.contains("type=\"application/json\">{}</script>"));
     }
@@ -219,6 +220,7 @@ mod ferriskey_login_page {
             );
         }
         assert!(html.contains("data-redirect=\"/home\""));
+        assert!(html.contains("role=\"alert\""), "errors are announced");
         assert!(html.contains("data-start=\"email\""));
         assert!(html.contains("<h1 class=\"text-2xl font-bold\">Welcome</h1>"));
         assert!(html.contains("<script>// Drives the Topcoat `ferriskey_login_page`"));

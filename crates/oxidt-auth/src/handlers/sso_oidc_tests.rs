@@ -999,6 +999,109 @@ async fn the_issuer_is_neither_csrf_checked_nor_rate_limited() {
 }
 
 #[tokio::test]
+async fn a_burst_of_logout_tokens_fetches_the_keys_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // An issuer whose keys take a moment, counting how often they are read.
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let keys = format!("http://{}/jwks", listener.local_addr().unwrap());
+    let counted = fetches.clone();
+    // How many more reads fail.
+    let broken = Arc::new(AtomicUsize::new(usize::MAX));
+    let fails = broken.clone();
+    let router = Router::new().route(
+        "/jwks",
+        get(move || async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let left = fails.load(Ordering::SeqCst);
+            if left > 0 {
+                fails.store(left - 1, Ordering::SeqCst);
+                return axum::Json(json!({}));
+            }
+            axum::Json(json!({ "keys": [{
+                "kty": "RSA", "alg": "RS256", "use": "sig", "kid": KID, "n": MODULUS, "e": "AQAB",
+            }]}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let issuer = mock_issuer_with(|doc| doc["jwks_uri"] = json!(keys)).await;
+
+    async fn burst(cache: &Arc<JwksCache>, token: &str) -> Vec<Result<(), JwtError>> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let (cache, token) = (cache.clone(), token.to_string());
+            tasks.spawn(async move { cache.validate_logout_token(&token).await.map(drop) });
+        }
+        tasks.join_all().await
+    }
+
+    // The issuer is failing: one try and its retry, and every caller hears
+    // "try again".
+    let token = sign_logout(&logout_claims(&issuer, "idp-1"));
+    let cache = Arc::new(JwksCache::oidc(&issuer, CLIENT_ID));
+    let results = burst(&cache, &token).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(JwtError::JwksFetchFailed)))
+    );
+    assert_eq!(fetches.swap(0, Ordering::SeqCst), 2, "while failing");
+
+    // It answers, and the same cache is past its retry floor: every logout of
+    // the burst goes through on one fetch.
+    broken.store(0, Ordering::SeqCst);
+    let failed_at = std::time::Instant::now() - crate::jwt::LOGOUT_JWKS_RETRY_FLOOR;
+    assert!(cache.logout_fetch.lock().await.replace(failed_at).is_some());
+    assert!(burst(&cache, &token).await.iter().all(Result::is_ok));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "while answering");
+
+    // One failed read loses no logout: the issuer may not send it again.
+    broken.store(1, Ordering::SeqCst);
+    let cold = Arc::new(JwksCache::oidc(&issuer, CLIENT_ID));
+    assert!(burst(&cold, &token).await.iter().all(Result::is_ok));
+}
+
+/// The first logout after a start needs the discovery document too.
+#[tokio::test]
+async fn one_failed_discovery_read_loses_no_logout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let base = issuer.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move {
+                if !failed.swap(true, Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::BAD_GATEWAY);
+                }
+                Ok(axum::Json(json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "jwks_uri": format!("{base}/jwks"),
+                })))
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|| async {
+                axum::Json(json!({ "keys": [{
+                    "kty": "RSA", "alg": "RS256", "use": "sig", "kid": KID, "n": MODULUS, "e": "AQAB",
+                }]}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let token = sign_logout(&logout_claims(&issuer, "idp-1"));
+    let cache = JwksCache::oidc(&issuer, CLIENT_ID);
+    assert!(cache.validate_logout_token(&token).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_app_that_does_not_record_logouts_answers_501() {
     let issuer = mock_issuer(None).await;
     let browser = app(&issuer, Arc::default()).await;

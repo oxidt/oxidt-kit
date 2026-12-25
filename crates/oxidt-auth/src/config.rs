@@ -2,7 +2,7 @@
 ///
 /// Replaces all reads from `AppState.config.*` and `AppState.secrets.*`
 /// that the auth crate previously needed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthConfig {
     /// URL for the login page (e.g. "/login")
     pub login_page_url: String,
@@ -31,6 +31,9 @@ pub struct AuthConfig {
     pub base_url: String,
     /// Whether auth rate limiting may trust X-Forwarded-For, X-Real-IP, and
     /// Forwarded headers from an upstream reverse proxy.
+    /// `X-Forwarded-For` is read first, so the proxy must append to it or
+    /// overwrite it: one that sets only `X-Real-IP` and passes the client's
+    /// `X-Forwarded-For` through lets the client choose its rate-limit key.
     pub trust_proxy_headers: bool,
 
     // ── SSO (browser-redirect login) ──────────────────────────────
@@ -100,6 +103,56 @@ pub struct AuthConfig {
     /// re-prompts everyone. Any string works: a date, a semver, a hash. The
     /// step links to `/legal/terms` and `/legal/privacy`, which the app serves.
     pub tos_version: Option<String>,
+}
+
+/// Without the client secret, so a config logged at boot does not carry it.
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field by name, so a new one cannot be forgotten here.
+        let Self {
+            login_page_url,
+            default_post_login_url,
+            dev_login_url,
+            ferriskey_url,
+            ferriskey_issuer_url,
+            ferriskey_realm,
+            ferriskey_client_id,
+            ferriskey_client_secret,
+            base_url,
+            trust_proxy_headers,
+            sso_enabled,
+            allowed_registration_emails,
+            allowed_registration_domains,
+            open_registration,
+            link_accounts_by_email,
+            password_login,
+            passkey_only_once_enrolled,
+            tos_version,
+        } = self;
+        f.debug_struct("AuthConfig")
+            .field("login_page_url", login_page_url)
+            .field("default_post_login_url", default_post_login_url)
+            .field("dev_login_url", dev_login_url)
+            .field("ferriskey_url", ferriskey_url)
+            .field("ferriskey_issuer_url", ferriskey_issuer_url)
+            .field("ferriskey_realm", ferriskey_realm)
+            .field("ferriskey_client_id", ferriskey_client_id)
+            .field(
+                "ferriskey_client_secret",
+                &ferriskey_client_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("base_url", base_url)
+            .field("trust_proxy_headers", trust_proxy_headers)
+            .field("sso_enabled", sso_enabled)
+            .field("allowed_registration_emails", allowed_registration_emails)
+            .field("allowed_registration_domains", allowed_registration_domains)
+            .field("open_registration", open_registration)
+            .field("link_accounts_by_email", link_accounts_by_email)
+            .field("password_login", password_login)
+            .field("passkey_only_once_enrolled", passkey_only_once_enrolled)
+            .field("tos_version", tos_version)
+            .finish()
+    }
 }
 
 impl Default for AuthConfig {
@@ -189,7 +242,19 @@ impl SsoSettings {
 
 #[cfg(all(test, feature = "axum"))]
 mod tests {
-    use super::SsoSettings;
+    use super::{AuthConfig, SsoSettings};
+
+    #[test]
+    fn debug_output_hides_the_client_secret() {
+        let config = AuthConfig {
+            ferriskey_client_secret: Some("s3cret".to_string()),
+            ..Default::default()
+        };
+        let text = format!("{config:?}");
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains(r#"ferriskey_client_secret: Some("[redacted]")"#));
+        assert!(text.contains(r#"login_page_url: "/login""#));
+    }
 
     fn settings(vars: &[(&str, &str)]) -> crate::AuthResult<SsoSettings> {
         SsoSettings::from_lookup(|key| {

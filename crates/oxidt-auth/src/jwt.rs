@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
 const CLOCK_LEEWAY_SECONDS: u64 = 60;
-const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `localhost` and `*.localhost`: names [`LoopbackPinned`] always resolves to
 /// this machine.
@@ -106,6 +106,13 @@ const LOGOUT_TOKEN_MAX_AGE_SECONDS: u64 = 300;
 /// anyone, unthrottled, and must not turn into a way to hammer the issuer.
 const LOGOUT_JWKS_REFRESH_FLOOR: Duration = Duration::from_secs(30);
 
+/// The same after a failed fetch, and its one retry. Short, because an issuer
+/// may send a logout only once: a refused one leaves that session signed in.
+pub(crate) const LOGOUT_JWKS_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
+/// Pause before the retry of a failed fetch.
+const LOGOUT_JWKS_RETRY_PAUSE: Duration = Duration::from_millis(250);
+
 /// Claims of a validated back-channel logout token.
 #[derive(Debug)]
 pub struct LogoutTokenClaims {
@@ -139,6 +146,10 @@ pub struct JwksCache {
     expected_issuers: Vec<String>,
     expected_audience: String,
     cache: RwLock<Option<CachedJwks>>,
+    /// Held while a logout token's key is fetched, so a burst of them shares
+    /// one fetch; carries when the last such fetch failed. Logins never wait
+    /// on it.
+    pub(crate) logout_fetch: tokio::sync::Mutex<Option<Instant>>,
     http: reqwest::Client,
     /// Set by [`JwksCache::oidc`]: the issuer whose discovery document supplies
     /// the JWKS URL, the one accepted `iss` and the SSO endpoints.
@@ -177,7 +188,11 @@ impl JwksCache {
             expected_issuers,
             expected_audience: client_id.to_string(),
             cache: RwLock::new(None),
-            http: reqwest::Client::new(),
+            logout_fetch: tokio::sync::Mutex::new(None),
+            http: reqwest::Client::builder()
+                .timeout(OIDC_HTTP_TIMEOUT)
+                .build()
+                .expect("reqwest::Client builder should not fail with a timeout"),
             oidc_issuer: None,
             discovery: tokio::sync::OnceCell::new(),
         }
@@ -202,6 +217,7 @@ impl JwksCache {
             expected_issuers: Vec::new(),
             expected_audience: client_id.to_string(),
             cache: RwLock::new(None),
+            logout_fetch: tokio::sync::Mutex::new(None),
             // Bounded: discovery runs one fetch at a time, so a hung issuer
             // would otherwise stall every login, logout and token check.
             http: reqwest::Client::builder()
@@ -350,7 +366,8 @@ impl JwksCache {
     /// `iss`, `aud` (and for a generic issuer, a single audience and `azp`).
     /// `required` claims must be present. On an unknown `kid` the keys are
     /// fetched again once, unless `refresh_floor` is set and they were
-    /// fetched more recently than that.
+    /// fetched more recently than that; with it, callers also fetch one at a
+    /// time.
     async fn decode_verified(
         &self,
         token: &str,
@@ -360,7 +377,12 @@ impl JwksCache {
         let header = jsonwebtoken::decode_header(token).map_err(|_| JwtError::InvalidToken)?;
         let kid = header.kid.as_deref().ok_or(JwtError::MissingKid)?;
 
-        let (jwks_url, issuers) = match self.oidc_endpoints().await? {
+        let mut endpoints = self.oidc_endpoints().await;
+        if endpoints.is_err() && refresh_floor.is_some() {
+            tokio::time::sleep(LOGOUT_JWKS_RETRY_PAUSE).await;
+            endpoints = self.oidc_endpoints().await;
+        }
+        let (jwks_url, issuers) = match endpoints? {
             Some(endpoints) => (endpoints.jwks_uri.as_str(), vec![endpoints.issuer.as_str()]),
             None => (
                 self.jwks_url.as_str(),
@@ -373,14 +395,29 @@ impl JwksCache {
             return self.decode_with_key(token, &key, &issuers, required);
         }
 
-        if let Some(floor) = refresh_floor
-            && self.fetched_within(floor)
-        {
-            return Err(JwtError::UnknownKid);
-        }
-
         // Key not found or cache expired — refresh JWKS (handles key rotation)
-        self.refresh_jwks(jwks_url).await?;
+        if let Some(floor) = refresh_floor {
+            let mut last_failure = self.logout_fetch.lock().await;
+            // Whoever held the lock may have fetched the key meanwhile.
+            if let Some(key) = self.find_key(kid) {
+                return self.decode_with_key(token, &key, &issuers, required);
+            }
+            if self.fetched_within(floor) {
+                return Err(JwtError::UnknownKid);
+            }
+            if last_failure.is_some_and(|at| at.elapsed() < LOGOUT_JWKS_RETRY_FLOOR) {
+                return Err(JwtError::JwksFetchFailed);
+            }
+            let mut fetched = self.refresh_jwks(jwks_url).await;
+            if fetched.is_err() {
+                tokio::time::sleep(LOGOUT_JWKS_RETRY_PAUSE).await;
+                fetched = self.refresh_jwks(jwks_url).await;
+            }
+            *last_failure = fetched.is_err().then(Instant::now);
+            fetched?;
+        } else {
+            self.refresh_jwks(jwks_url).await?;
+        }
 
         let key = self.find_key(kid).ok_or(JwtError::UnknownKid)?;
         self.decode_with_key(token, &key, &issuers, required)

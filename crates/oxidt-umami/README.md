@@ -27,7 +27,8 @@ The forwarder passes `X-Forwarded-For` upstream. Umami derives country and the
 daily visitor hash from the client IP; a proxy that drops it hands Umami the
 *server's* address for every visitor, collapsing unique visitors and putting
 the whole audience in one country. (Three of the four original app copies had
-this bug.)
+this bug.) It also passes the user agent and the tracker's own `x-umami-cache`
+visit token, and nothing else: no cookies.
 
 ## Server (feature `server`)
 
@@ -43,7 +44,8 @@ router
 `UMAMI_HOST` is the switch (e.g. `https://umami.example.com`). Unset, both
 routes 404 and the tag fails harmlessly — which is also what keeps local
 development out of the production statistics. The script is cached in-process
-for an hour and served stale on upstream failure.
+for an hour and served stale on upstream failure. Requests to Umami time out
+after 5 s.
 
 ## Client bridge (target-gated, no feature)
 

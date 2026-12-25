@@ -392,7 +392,9 @@ pub fn LoginPage(
     let inner = rsx!(
                     // Success display
                     if let Some(msg) = success_msg() {
-                        div { class: "alert alert-success mb-4",
+                        div {
+                            class: "alert alert-success mb-4",
+                            role: "status",
                             svg {
                                 xmlns: "http://www.w3.org/2000/svg",
                                 class: "stroke-current shrink-0 h-5 w-5",
@@ -411,7 +413,9 @@ pub fn LoginPage(
 
                     // Error display
                     if let Some(err) = error_msg() {
-                        div { class: "alert alert-error mb-4",
+                        div {
+                            class: "alert alert-error mb-4",
+                            role: "alert",
                             svg {
                                 xmlns: "http://www.w3.org/2000/svg",
                                 class: "stroke-current shrink-0 h-5 w-5",
@@ -436,8 +440,11 @@ pub fn LoginPage(
                                 class: "space-y-4",
                                 fieldset {
                                     class: "fieldset",
-                                    label { class: "fieldset-label", {crate::locale::tr("Email address")} }
+                                    label { class: "fieldset-label", r#for: "oxidt-login-email",
+                                        {crate::locale::tr("Email address")}
+                                    }
                                     input {
+                                        id: "oxidt-login-email",
                                         r#type: "email",
                                         class: "input input-bordered w-full",
                                         placeholder: "you@example.com",
@@ -502,6 +509,15 @@ pub fn LoginPage(
                                 p { class: "text-sm text-base-content/50",
                                     {crate::locale::tr("Follow the prompt from your browser or device.")}
                                 }
+                                // Shown once the ceremony has failed: nothing
+                                // else on this step leads anywhere.
+                                if error_msg().is_some() {
+                                    button {
+                                        class: "btn btn-ghost btn-sm text-base-content/50",
+                                        onclick: on_back,
+                                        {crate::locale::tr("Back")}
+                                    }
+                                }
                             }
                         ),
 
@@ -519,8 +535,11 @@ pub fn LoginPage(
                                     class: "space-y-4",
                                     fieldset {
                                         class: "fieldset",
-                                        label { class: "fieldset-label", {crate::locale::tr("Password")} }
+                                        label { class: "fieldset-label", r#for: "oxidt-login-password",
+                                            {crate::locale::tr("Password")}
+                                        }
                                         input {
+                                            id: "oxidt-login-password",
                                             r#type: "password",
                                             class: "input input-bordered w-full",
                                             placeholder: crate::locale::tr("Enter your password"),
@@ -565,8 +584,11 @@ pub fn LoginPage(
                                     class: "space-y-4",
                                     fieldset {
                                         class: "fieldset",
-                                        label { class: "fieldset-label", {crate::locale::tr("Verification code")} }
+                                        label { class: "fieldset-label", r#for: "oxidt-login-otp",
+                                            {crate::locale::tr("Verification code")}
+                                        }
                                         input {
+                                            id: "oxidt-login-otp",
                                             r#type: "text",
                                             class: "input input-bordered w-full text-center text-xl tracking-widest",
                                             placeholder: "000000",
@@ -1054,7 +1076,7 @@ fn start_session_flow(
 }
 
 /// Trigger the WebAuthn browser API to get a passkey assertion, then verify it.
-/// On failure/cancel, transitions to OtpCodeInput via the fallback endpoint.
+/// On failure/cancel, stays on the passkey step with the error and a way back.
 #[cfg(feature = "web")]
 fn trigger_passkey_auth(
     passkey_options: Signal<Option<String>>,

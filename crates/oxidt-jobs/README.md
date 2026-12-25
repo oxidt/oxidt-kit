@@ -9,6 +9,9 @@ backoff (capped at an hour) with an optional retry-after, and a worker pool.
 oxidt-jobs = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-jobs-v0.1.4" }
 ```
 
+This page describes the current source. `oxidt-jobs-v0.1.4` still calls `schedule`
+only between attempts.
+
 ## Why
 
 Every oxidt app carried its own copy of the same 250-line `jobs.rs`, and the
@@ -34,7 +37,8 @@ impl oxidt_jobs::Handler for Jobs {
         Ok(())
     }
     async fn schedule(&self) -> Result<(), sqlx::Error> {
-        // Recurring work: time-bucketed dedupe_key, so racing replicas insert once.
+        // Recurring work, called again two seconds after it returns, also while attempts run:
+        // time-bucketed dedupe_key, so racing replicas insert once.
         Ok(())
     }
 }

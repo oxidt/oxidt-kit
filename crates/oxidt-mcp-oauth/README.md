@@ -10,6 +10,10 @@ storage, sessions or consent page.
 oxidt-mcp-oauth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-mcp-oauth-v0.1.0" }
 ```
 
+This page describes the current source. `oxidt-mcp-oauth-v0.1.0` has no `wag`
+feature, matches a loopback callback with its port, and does not count an empty
+`resource` or `scope` as absent.
+
 No axum, no database, no clock. Every function is pure: requests in, a
 validated value or an `OAuthError` out.
 
@@ -79,8 +83,8 @@ match authorize::validate(&req, &client.redirect_uris, &allowlist, &scopes, Some
   `grant_types` must include `authorization_code` and nothing beyond
   `refresh_token`; `response_types` exactly `code`; `client_name` trimmed,
   non-blank, ≤ 100 bytes, no control characters.
-- **Authorize.** Redirect URI registered *and* allowed (else no redirect),
-  `response_type=code`, `S256` only with a 43-character challenge, `state`
+- **Authorize.** Redirect URI registered (a loopback one on any port, RFC 8252
+  §7.3) *and* allowed (else no redirect), `response_type=code`, `S256` only with a 43-character challenge, `state`
   ≤ 2048 bytes, `resource` must match when bound, scope via `Scopes`.
 - **Token.** `client_id` and `redirect_uri` required and equal to the stored
   code's, `expires_at > now`, verifier 43–128 unreserved characters and PKCE
@@ -99,8 +103,10 @@ registration and no refresh token. Draft-02 via
   it the document is unchanged.
 - At the token endpoint, when `grant_type` is
   `urn:ietf:params:oauth:grant-type:jwt-bearer`, `wag::exchange` checks the
-  request and the grant and returns the agent (`iss` + `sub`, `tenant`, the
-  issuer's claims), the resource and the scope to issue a token for.
+  request and the grant and returns the agent (`iss` + `sub`, plus `tenant`
+  when the issuer is shared, and the issuer's claims), the resource and the
+  scope to issue a token for. The `jti` is recorded only once the whole
+  request is accepted, so a refused scope can be retried with the same grant.
   It is `async` (the replay store is the app's and may be remote), so this
   part is not pure: `now` is still passed in.
 - `resource` must be one of the app's MCP resource URIs (`invalid_target`); a
@@ -109,14 +115,17 @@ registration and no refresh token. Draft-02 via
   required scopes; the parameter may not go beyond the claim; then
   `Scopes::validate_scope` (`invalid_scope`).
 - `Refused::Grant(UnknownKey { registration })` means refetch that issuer's
-  JWKS and try once more; every other refusal goes out as its `OAuthError`.
+  JWKS and try once more — at most every few seconds per issuer, since anyone
+  can cause it; every other refusal goes out as its `OAuthError`.
+- An empty `resource` or `scope` counts as absent (RFC 6749 §3.1), here and at
+  the authorize and token endpoints.
 
 ## RFCs
 
 6749 (OAuth 2.0), 7591 (dynamic client registration), 7636 (PKCE), 8414
 (authorization server metadata), 8707 (resource indicators), 9728 (protected
 resource metadata). OAuth 2.1 defaults throughout: S256 only, no implicit grant,
-exact redirect-URI matching.
+exact redirect-URI matching except for the port of a loopback callback.
 
 ## License
 

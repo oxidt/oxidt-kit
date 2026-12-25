@@ -3232,6 +3232,7 @@ name = "oxidt-caldav"
 version = "0.3.1"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "ephyra",
  "icalendar",
  "oxidt-egress",
@@ -3340,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "oxidt-mcp-oauth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ephyra",
  "oxidt-crypto",
@@ -3444,6 +3445,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "tracing",
  "web-sys",
 ]
@@ -4104,9 +4106,9 @@ dependencies = [
 
 [[package]]
 name = "roxmltree"
-version = "0.21.1"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]

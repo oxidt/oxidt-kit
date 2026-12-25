@@ -578,3 +578,74 @@ test('applyRemote keeps [[links]] shown and resolves new ones', async ({ page })
     await expect(source(page)).toHaveValue('Also [[p2]]. See [[p1]] and [[gone]].');
     await expect(page.locator('.md-wiki-link')).toHaveText(['Brief', 'Plan']);
 });
+
+test('a link that runs script reaches the host without an address', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(field(page)).toBeVisible();
+    await write(page, '[one](javascript:alert(1)) [two](<JAVA\tscript:alert(1)>) [three](javascript\\:alert(1)) [four](data:text/html,x) [five](mailto:a@b.c)\n\nend');
+    await page.keyboard.press('ControlOrMeta+End');
+    for (const name of ['one', 'two', 'three', 'four', 'five']) await page.locator('.md-link', { hasText: name }).click({ modifiers: ['ControlOrMeta'] });
+    expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual([null, null, null, null, 'mailto:a@b.c']);
+});
+
+test('a wiki link that runs script reaches the host without an address', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(page.locator('.md-wiki-link')).toHaveText(['Plan']);
+    await page.evaluate(() => { window.hrefs = { p1: 'javascript:alert(1)' }; window.titles.p1 = 'Bad'; });
+    await page.locator('oxidt-markdown-editor').evaluate(el => el.editor.refreshLinks());
+    await expect(page.locator('.md-wiki-link')).toHaveText(['Bad']);
+    // Shown, then as source with the cursor in it.
+    await page.locator('.md-wiki-link').click({ modifiers: ['ControlOrMeta'] });
+    await page.locator('.md-wiki-link').click();
+    await page.locator('.md-link', { hasText: 'p1' }).click({ modifiers: ['ControlOrMeta'] });
+    const link = { kind: 'wiki', target: 'p1', href: null };
+    expect(await page.evaluate(() => window.links)).toEqual([link, link]);
+});
+
+test('insert and replace refuse an offset that is no whole number', async ({ page }) => {
+    await page.goto('/');
+    await expect(field(page)).toBeVisible();
+    await write(page, 'Hello');
+    const results = await page.locator('oxidt-markdown-editor').evaluate(({ editor }) => [NaN, 1.5, undefined, '1']
+        .flatMap(at => [editor.insert(at, 'z'), editor.replace(at, 3, 'z'), editor.replace(0, at, 'z')]));
+    expect(results).toEqual(Array(12).fill(false));
+    await expect(source(page)).toHaveValue('Hello');
+});
+
+test('link and image addresses drop their brackets and escapes', async ({ page }) => {
+    await page.goto('/?wiki');
+    await expect(field(page)).toBeVisible();
+    await write(page, '[one](<https://example.com/a b>) [two](https://example.com/A_\\(b\\)) ![pic](<a b.png>)\n\nend');
+    await page.keyboard.press('ControlOrMeta+End');
+    for (const name of ['one', 'two']) await page.locator('.md-link', { hasText: name }).click({ modifiers: ['ControlOrMeta'] });
+    expect((await page.evaluate(() => window.links)).map(link => link.href)).toEqual(['https://example.com/a b', 'https://example.com/A_(b)']);
+    await expect(page.locator('img.md-image')).toHaveAttribute('src', 'a b.png');
+});
+
+test('checkboxes follow the field being disabled and enabled', async ({ page }) => {
+    const editor = page.locator('oxidt-markdown-editor');
+    await editor.evaluate(el => el.editor.setValue('- [ ] Task\n\nEnd', false));
+    const box = page.locator('input.md-task');
+    await expect(box).toBeEnabled();
+    await source(page).evaluate(el => { el.disabled = true; });
+    await expect(box).toBeDisabled();
+    await box.click({ force: true });
+    await expect(source(page)).toHaveValue('- [ ] Task\n\nEnd');
+    await source(page).evaluate(el => { el.disabled = false; });
+    await box.click();
+    await expect(source(page)).toHaveValue('- [x] Task\n\nEnd');
+});
+
+test('text with CRLF line ends is inserted and an offset outside the text is refused', async ({ page }) => {
+    const run = (method, ...args) => page.locator('oxidt-markdown-editor').evaluate((el, [method, args]) => el.editor[method](...args), [method, args]);
+    await run('setValue', 'ab', false);
+    expect(await run('insert', 2, '\r\nc')).toBe(true);
+    await expect(source(page)).toHaveValue('ab\nc');
+    expect(await run('replace', 0, 4, 'x\r\ny\r\n')).toBe(true);
+    await expect(source(page)).toHaveValue('x\ny\n');
+    expect(await run('insert', 99, 'z')).toBe(false);
+    expect(await run('insert', -1, 'z')).toBe(false);
+    const inputs = await page.evaluate(() => window.inputs);
+    await run('setValue', 'x\r\ny\r\n');
+    expect(await page.evaluate(() => window.inputs)).toBe(inputs);
+});

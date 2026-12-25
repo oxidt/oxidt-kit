@@ -111,7 +111,12 @@ async fn steps(
         // Enabled by the script, so a submit before it ran can't fall through
         // to a native GET. `contents` keeps it out of the layout.
         <fieldset data-steps="" class="contents" disabled=(true)>
-            <div data-alert="success" hidden=(true) class="alert alert-success mb-4">
+            <div
+                data-alert="success"
+                role="status"
+                hidden=(true)
+                class="alert alert-success mb-4"
+            >
                 icon(
                     d: CHECK_CIRCLE,
                     class: "stroke-current shrink-0 h-5 w-5",
@@ -119,7 +124,12 @@ async fn steps(
                 )
                 <span data-msg=""></span>
             </div>
-            <div data-alert="error" hidden=(true) class="alert alert-error mb-4">
+            <div
+                data-alert="error"
+                role="alert"
+                hidden=(true)
+                class="alert alert-error mb-4"
+            >
                 icon(
                     d: X_CIRCLE,
                     class: "stroke-current shrink-0 h-5 w-5",

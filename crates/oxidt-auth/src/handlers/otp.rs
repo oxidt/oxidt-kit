@@ -32,6 +32,25 @@ pub(super) const CUSTOM_OTP_LAST_SENT_AT_KEY: &str = "custom_otp.last_sent_at";
 pub(super) const CUSTOM_OTP_RESEND_COUNT_KEY: &str = "custom_otp.resend_count";
 pub(super) const RESEND_COOLDOWN_SECONDS: i64 = 30;
 pub(super) const MAX_RESEND_COUNT: u32 = 5;
+/// The count lapses this long after the last code. The session outlives that
+/// by weeks, and only a login clears it, which may need the code it withholds.
+/// As long as the per-address cap ([`OtpGuard`]) counts.
+const RESEND_COUNT_WINDOW_SECONDS: i64 = 60 * 60;
+
+/// Codes this session has been sent that count towards [`MAX_RESEND_COUNT`].
+pub(super) async fn resend_count(session: &tower_sessions::Session) -> AuthResult<u32> {
+    let lapsed = session
+        .get::<i64>(CUSTOM_OTP_LAST_SENT_AT_KEY)
+        .await?
+        .is_some_and(|at| chrono::Utc::now().timestamp() - at >= RESEND_COUNT_WINDOW_SECONDS);
+    if lapsed {
+        return Ok(0);
+    }
+    Ok(session
+        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
+        .await?
+        .unwrap_or(0))
+}
 
 // ── Per-session attempt-counter serialisation ───────────────────────
 //
@@ -226,15 +245,11 @@ pub(super) async fn generate_and_send_otp(
             })?;
     }
 
+    // Read before the timestamp it depends on is replaced.
+    let count = resend_count(session).await?;
     session
         .insert(CUSTOM_OTP_LAST_SENT_AT_KEY, chrono::Utc::now().timestamp())
         .await?;
-
-    let count = session
-        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
-        .await
-        .unwrap_or(None)
-        .unwrap_or(0);
     session
         .insert(CUSTOM_OTP_RESEND_COUNT_KEY, count + 1)
         .await?;
@@ -281,8 +296,9 @@ async fn verify_otp_from_session(
         .map_err(|_| "Session error".to_string())?
         .ok_or_else(|| "No verification code in progress".to_string())?;
 
+    // Neither refusal clears the code: it stays refused, and `/otp/resend`,
+    // where both messages send the person, only replaces a code it finds.
     if chrono::Utc::now().timestamp() > expires_at {
-        clear_otp_state(session).await;
         return Err("Verification code has expired. Please request a new one.".to_string());
     }
 
@@ -293,7 +309,6 @@ async fn verify_otp_from_session(
         .unwrap_or(0);
 
     if attempts >= MAX_OTP_ATTEMPTS {
-        clear_otp_state(session).await;
         return Err(
             "Too many failed attempts. Please request a new verification code.".to_string(),
         );
@@ -420,7 +435,7 @@ mod tests {
         for task in tasks {
             match task.await.unwrap() {
                 Err(msg) if msg.starts_with("Invalid verification code") => evaluated += 1,
-                Err(_) => {} // cap reached, or the code already cleared by it
+                Err(_) => {} // cap reached
                 Ok(email) => panic!("wrong code accepted for {email}"),
             }
         }

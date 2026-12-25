@@ -82,8 +82,9 @@ impl AuthorizeError {
 /// Validate an authorize request for a client the app has already looked up
 /// (an unknown `client_id` is the app's `invalid_client` / error page).
 ///
-/// In order: `redirect_uri` must be one of `client_redirect_uris` **and** on
-/// the allowlist; `response_type=code`; `code_challenge_method=S256` (`plain`
+/// In order: `redirect_uri` must be one of `client_redirect_uris` (an `http`
+/// loopback one on any port, RFC 8252 §7.3) **and** on the allowlist;
+/// `response_type=code`; `code_challenge_method=S256` (`plain`
 /// is rejected) with a well-formed 43-character challenge; `state` at most
 /// 2048 bytes; `resource`, when the server binds one (`resource =
 /// Some(expected)`), absent or equal to it; `scope` valid for `scopes`.
@@ -94,7 +95,9 @@ pub fn validate(
     scopes: &Scopes,
     resource: Option<&str>,
 ) -> Result<Validated, AuthorizeError> {
-    if !client_redirect_uris.contains(&req.redirect_uri)
+    if !client_redirect_uris
+        .iter()
+        .any(|registered| is_registered(registered, &req.redirect_uri))
         || !allowlist.redirect_uri_allowed(&req.redirect_uri)
     {
         return Err(AuthorizeError::InvalidRedirectUri);
@@ -119,12 +122,15 @@ pub fn validate(
     if req.state.as_ref().is_some_and(|s| s.len() > MAX_STATE) {
         return fail(OAuthError::invalid_request("state is too long"));
     }
-    if let (Some(expected), Some(requested)) = (resource, &req.resource)
+    // A parameter sent without a value is omitted (RFC 6749 §3.1).
+    let asked_resource = req.resource.as_deref().filter(|r| !r.is_empty());
+    let asked_scope = req.scope.as_deref().filter(|s| !s.is_empty());
+    if let (Some(expected), Some(requested)) = (resource, asked_resource)
         && requested != expected
     {
         return fail(OAuthError::invalid_target("unknown resource"));
     }
-    let scope = match &req.scope {
+    let scope = match asked_scope {
         None => scopes.default_scope(),
         Some(s) => match scopes.validate_scope(s) {
             Ok(granted) => granted.join(" "),
@@ -139,6 +145,30 @@ pub fn validate(
         state: req.state.clone(),
         resource: resource.map(str::to_string),
     })
+}
+
+/// Is `asked` the callback `registered`? Equal strings, except that an `http`
+/// loopback callback may differ in its port: a native app listens on whatever
+/// port is free (RFC 8252 §7.3, RFC 9700 §2.1). Compared as written: a parsed
+/// URL has its `..`, its letter case and its line breaks already tidied away.
+fn is_registered(registered: &str, asked: &str) -> bool {
+    registered == asked
+        || without_port(registered).is_some_and(|parts| without_port(asked) == Some(parts))
+}
+
+/// The host and the path of an `http` loopback callback, port left out.
+fn without_port(uri: &str) -> Option<(&str, &str)> {
+    let uri = uri.strip_prefix("http://")?;
+    ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .find_map(|host| {
+            let rest = uri.strip_prefix(host)?;
+            let path = match rest.strip_prefix(':') {
+                Some(port) => port.trim_start_matches(|c: char| c.is_ascii_digit()),
+                None => rest,
+            };
+            (path.is_empty() || path.starts_with('/')).then_some((host, path))
+        })
 }
 
 /// `redirect_uri` with `params` appended to its query — the authorization
@@ -211,6 +241,12 @@ mod tests {
         assert_eq!(v.resource.as_deref(), Some(RESOURCE));
         assert_eq!(v.state.as_deref(), Some("state & encoded=✓"));
 
+        // Sent empty: as if omitted.
+        let mut req = valid();
+        req.resource = Some(String::new());
+        req.scope = Some(String::new());
+        assert_eq!(check(&req).unwrap().scope, "tasks:write");
+
         let mut req = valid();
         req.resource = Some(RESOURCE.into());
         req.scope = Some("tasks:write offline_access".into());
@@ -263,6 +299,114 @@ mod tests {
         let mut p = valid();
         p.scope = Some("tasks:write calendar:read".into());
         assert_eq!(check(&p).unwrap_err().error(), "invalid_scope");
+    }
+
+    /// RFC 8252 §7.3: a native app listens on whatever port is free, so only
+    /// the port may differ from the registered loopback callback.
+    #[test]
+    fn a_loopback_callback_may_come_back_on_another_port() {
+        let list = Allowlist::claude().with_chatgpt();
+        let ask = |registered: &str, asked: &str, list: &Allowlist| {
+            let mut p = valid();
+            p.redirect_uri = asked.into();
+            validate(&p, &[registered.to_string()], list, &scopes(), None)
+        };
+        for (registered, asked) in [
+            (
+                "http://127.0.0.1/callback",
+                "http://127.0.0.1:51004/callback",
+            ),
+            (
+                "http://localhost:3118/callback",
+                "http://localhost:4000/callback",
+            ),
+            ("http://[::1]:3118/callback", "http://[::1]/callback"),
+        ] {
+            // The code is bound to the callback asked for, port included.
+            assert_eq!(ask(registered, asked, &list).unwrap().redirect_uri, asked);
+            let never = list.clone().with_loopback_http(LoopbackHttp::Never);
+            assert_eq!(
+                ask(registered, asked, &never).unwrap_err(),
+                AuthorizeError::InvalidRedirectUri
+            );
+        }
+        // Anything but the port differs, if only in the spelling.
+        let registered = "http://localhost:3118/callback";
+        for asked in [
+            "http://localhost:4000/other/../callback",
+            "http://localhost:4000/%2e%2e/callback",
+            "http://localhost:4000/./callback",
+            "http://localhost:4000//callback",
+            "http://localhost:4000\\callback",
+            "http://localhost:4000/callback/",
+            "http://localhost:4000/Callback",
+            "http://localhost:4000/%63allback",
+            "http://localhost:4000/call\tback",
+            "http://localhost:4000/callback ",
+            " http://localhost:4000/callback",
+            "http://localhost:4000/callback?",
+            "http://localhost:4000/callback?a=b",
+            "http://localhost:4000/callback#",
+            "http://localhost:4000/callback#a",
+            "http://localhost:4000",
+            "http://localhost:4000?/callback",
+            "http://localhost:4000#/callback",
+            "http://@localhost:4000/callback",
+            "http://:@localhost:4000/callback",
+            "http://user@localhost:4000/callback",
+            "http://localhost:4000@evil.test/callback",
+            "http://localhost:@evil.test/callback",
+            "http://localhost:4000:1/callback",
+            "http://localhost:65536/callback",
+            "http://localhost:+1/callback",
+            "http://localhost:4000.evil.test/callback",
+            "http://localhost.evil.test:4000/callback",
+            "http://localhost.:4000/callback",
+            "http://LOCALHOST:4000/callback",
+            "http://local\nhost:4000/callback",
+            "http://127.0.0.1:4000/callback",
+            "http://127.1:4000/callback",
+            "http://[::1]:4000/callback",
+            "HTTP://localhost:4000/callback",
+            "http:/localhost:4000/callback",
+            "http:localhost:4000/callback",
+            "http:\\\\localhost:4000/callback",
+            "https://localhost:4000/callback",
+        ] {
+            assert_eq!(
+                ask(registered, asked, &list).unwrap_err(),
+                AuthorizeError::InvalidRedirectUri,
+                "{asked:?}"
+            );
+        }
+        for (registered, asked) in [
+            ("http://127.0.0.1/callback", "http://127.0.0.1:51004/other"),
+            (
+                "http://127.0.0.1/callback",
+                "http://localhost:51004/callback",
+            ),
+            (
+                "http://127.0.0.1/callback",
+                "http://127.0.0.1:51004/callback?a=b",
+            ),
+            (
+                "http://127.0.0.1/callback",
+                "http://evil.test:51004/callback",
+            ),
+            (CALLBACK, "http://127.0.0.1:51004/api/mcp/auth_callback"),
+            // Only loopback: any other callback matches verbatim.
+            (CALLBACK, "https://claude.ai:443/api/mcp/auth_callback"),
+            (
+                "https://chatgpt.com/connector/oauth/abc",
+                "https://chatgpt.com:443/connector/oauth/abc",
+            ),
+        ] {
+            assert_eq!(
+                ask(registered, asked, &list).unwrap_err(),
+                AuthorizeError::InvalidRedirectUri,
+                "{registered} -> {asked}"
+            );
+        }
     }
 
     #[test]

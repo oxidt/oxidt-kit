@@ -524,7 +524,7 @@ fn verify_signature(cose: &[u8], message: &[u8], signature: &[u8]) -> WebauthnRe
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
@@ -591,7 +591,7 @@ mod tests {
         out
     }
 
-    fn cose_ed25519(public_key: &[u8]) -> Vec<u8> {
+    pub(crate) fn cose_ed25519(public_key: &[u8]) -> Vec<u8> {
         let map = Cbor::Map(vec![
             (Cbor::Integer(1.into()), Cbor::Integer(1.into())), // kty: OKP
             (Cbor::Integer(3.into()), Cbor::Integer((-8).into())), // alg: EdDSA
@@ -617,7 +617,7 @@ mod tests {
         out
     }
 
-    fn registration_credential(
+    pub(crate) fn registration_credential(
         challenge: &str,
         origin: &str,
         cred_id: &[u8],

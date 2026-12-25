@@ -36,8 +36,9 @@ pub struct S3Config {
     /// TCP connect timeout. Default 10 s.
     pub connect_timeout: Duration,
     /// Inactivity timeout between reads of a response. Bounds a stalled
-    /// connection without capping the total transfer time, so a slow 200 MB
-    /// upload still completes. Default 30 s.
+    /// connection without capping the total transfer time of a download. An
+    /// upload gets this long plus the time its body takes at 128 KiB/s, so a
+    /// slow 200 MB upload still completes. Default 30 s.
     pub read_timeout: Duration,
 }
 

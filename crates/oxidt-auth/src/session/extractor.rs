@@ -6,7 +6,7 @@ use crate::session::login::{LOGGED_IN_USER_SESSION_KEY, TOS_PENDING_REDIRECT_KEY
 use axum::http::request::Parts;
 
 /// Session data available to the backend when the user is logged in.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct LoggedInData {
     pub id: String,
     pub sub: String,
@@ -14,6 +14,19 @@ pub struct LoggedInData {
     pub username: String,
     pub avatar_url: Option<String>,
     pub id_token: String,
+}
+
+impl std::fmt::Debug for LoggedInData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoggedInData")
+            .field("id", &self.id)
+            .field("sub", &self.sub)
+            .field("email", &self.email)
+            .field("username", &self.username)
+            .field("avatar_url", &self.avatar_url)
+            .field("id_token", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Used for extracting in the server functions.

@@ -15,7 +15,7 @@ body.addEventListener('markdown-resolve', event => {
     event.preventDefault();
     window.asked.push(event.detail.targets);
     setTimeout(() => event.detail.respond(Object.fromEntries(event.detail.targets.map(t =>
-        [t, window.titles[t] ? { title: window.titles[t], href: '/p/' + t } : null]))), 20);
+        [t, window.titles[t] ? { title: window.titles[t], href: window.hrefs?.[t] ?? '/p/' + t } : null]))), 20);
 });
 body.addEventListener('markdown-link', event => { event.preventDefault(); window.links.push(event.detail); });
 </script>`;

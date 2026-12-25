@@ -7,8 +7,11 @@ redirects by hand.
 
 ```toml
 [dependencies]
-oxidt-egress = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-egress-v0.1.0" }
+oxidt-egress = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-egress-v0.1.1" }
 ```
+
+This page describes the current source. `oxidt-egress-v0.1.1` still lets the
+6to4 relay addresses (`192.88.99.0/24`) through.
 
 Features: `client` (default) adds the pinned reqwest 0.13 client; `tokio` adds
 `guard_host_async`. Without either, the crate is `url` + `thiserror`.
@@ -24,8 +27,8 @@ and the database on the private network.
 - **https only, never userinfo.** `check_url` refuses other schemes and any
   `user:pass@`, and the client enforces https again.
 - **Every resolved address is checked**, not just the first: loopback, private,
-  link-local, carrier-grade NAT, benchmarking, documentation, multicast and
-  reserved IPv4; IPv6 must be global unicast (no unique-local, no 6to4, no
+  link-local, carrier-grade NAT, benchmarking, documentation, multicast,
+  reserved and 6to4 relay IPv4; IPv6 must be global unicast (no unique-local, no 6to4, no
   documentation, no `2001::/23`), and IPv4-mapped IPv6 is judged as the IPv4 it
   carries. So is a NAT64 address (`64:ff9b::/96`), which is how an IPv6-only
   network resolves every IPv4 host.
@@ -114,7 +117,7 @@ Bound the body while it downloads, not after — a server that lies about
 ## On a different reqwest version
 
 `pinned_client` and `pin` are reqwest 0.13. On another version, use the core
-and apply the pin yourself — it's three builder calls plus the policy:
+and apply the pin yourself:
 
 ```rust
 let pinned = oxidt_egress::guard_host(&url)?;
@@ -123,6 +126,10 @@ let client = reqwest::Client::builder()
     .resolve_to_addrs(&pinned.host, &pinned.addrs)
     .build()?;
 ```
+
+Unlike `pinned_client`, this client looks up any other host itself, unchecked,
+and keeps reqwest's own retries. Use it for the one URL you guarded, or add a
+`dns_resolver` that refuses every name.
 
 ## License
 

@@ -10,7 +10,7 @@ use oxidt_egress::{UrlPolicy, check_url, guard_host, is_forbidden, next_hop};
 use url::Url;
 
 /// The IPv4 networks `is_forbidden`'s docs name, as (first address, prefix).
-const V4: [([u8; 4], u8); 13] = [
+const V4: [([u8; 4], u8); 14] = [
     ([0, 0, 0, 0], 8),
     ([10, 0, 0, 0], 8),
     ([100, 64, 0, 0], 10),
@@ -19,6 +19,7 @@ const V4: [([u8; 4], u8); 13] = [
     ([172, 16, 0, 0], 12),
     ([192, 0, 0, 0], 24),
     ([192, 0, 2, 0], 24),
+    ([192, 88, 99, 0], 24),
     ([192, 168, 0, 0], 16),
     ([198, 18, 0, 0], 15),
     ([198, 51, 100, 0], 24),

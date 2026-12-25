@@ -1,15 +1,21 @@
 //! Webhook signature verification for Polar webhooks.
 //!
 //! Polar uses the Standard Webhooks protocol for webhook delivery.
-//! The webhook secret needs special handling: Polar SDK encodes the ENTIRE secret
-//! (including any prefix like `polar_whs_`) as base64, then the standardwebhooks
-//! library expects a `whsec_` prefix.
+//! How the secret becomes the HMAC key depends on when Polar generated it:
+//! - Since 2026-09-08: a Standard Webhooks `whsec_<base64>` secret, used as-is.
+//! - Before that, and for secrets the user chose: the bytes of the ENTIRE secret
+//!   (including any prefix like `polar_whs_`), which the standardwebhooks library
+//!   takes as base64 behind a `whsec_` prefix.
+//!
+//! See <https://polar.sh/docs/integrate/webhooks/delivery#custom-validation>.
 
 use crate::error::{PolarError, PolarResult};
 use base64::Engine;
 use http::HeaderMap;
 
 /// Normalize a Polar webhook secret for use with the standardwebhooks library.
+///
+/// Only for Polar's original signing scheme; [`verify_webhook`] handles both.
 ///
 /// Polar SDK encodes the ENTIRE secret (including any prefix) as base64:
 /// `Buffer.from(secret, "utf-8").toString("base64")`
@@ -107,12 +113,21 @@ pub fn verify_webhook(secret: &str, headers: &HeaderMap, body: &[u8]) -> PolarRe
         return Err(PolarError::MissingWebhookHeaders(missing));
     }
 
-    // Normalize the secret for standardwebhooks
+    // The secret does not tell which scheme it belongs to, so try both keys.
+    let secret = secret.trim();
     let normalized_secret = normalize_polar_webhook_secret(secret);
+    let standard = secret
+        .strip_prefix("whsec_")
+        .filter(|key| !key.is_empty())
+        .and_then(|_| standardwebhooks::Webhook::new(secret).ok());
+    if standard.is_some_and(|wh| wh.verify(body, headers).is_ok()) {
+        tracing::debug!("Webhook signature verified successfully");
+        return Ok(());
+    }
 
     tracing::debug!(
         "Original secret len: {}, Encoded len: {}",
-        secret.trim().len(),
+        secret.len(),
         normalized_secret.len() - 6 // subtract "whsec_" prefix length
     );
 
@@ -183,7 +198,8 @@ mod tests {
         // A blank secret normalizes to an empty HMAC key, which anyone can sign with.
         let body = b"{}";
         let ts = chrono::Utc::now().timestamp();
-        let sig = standardwebhooks::Webhook::new("whsec_")
+        // HMAC pads keys with zeros, so one zero byte signs like the empty key.
+        let sig = standardwebhooks::Webhook::new("whsec_AA==")
             .unwrap()
             .sign("msg_1", ts, body)
             .unwrap();
@@ -198,6 +214,45 @@ mod tests {
                 Err(PolarError::WebhookVerification(_))
             ));
         }
+    }
+
+    fn signed_headers(key: &str, body: &[u8]) -> HeaderMap {
+        let ts = chrono::Utc::now().timestamp();
+        let sig = standardwebhooks::Webhook::new(key)
+            .unwrap()
+            .sign("msg_1", ts, body)
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("webhook-id", "msg_1".parse().unwrap());
+        headers.insert("webhook-timestamp", ts.to_string().parse().unwrap());
+        headers.insert("webhook-signature", sig.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn verify_accepts_both_polar_signing_schemes() {
+        let body = b"{}";
+        let secret = "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD";
+        let standard = signed_headers(secret, body);
+        let legacy = signed_headers(&normalize_polar_webhook_secret(secret), body);
+        for headers in [&standard, &legacy] {
+            assert!(verify_webhook(secret, headers, body).is_ok());
+            assert!(verify_webhook(&format!(" {secret}\n"), headers, body).is_ok());
+            assert!(verify_webhook(secret, headers, b"[]").is_err());
+            assert!(verify_webhook("whsec_AAAA", headers, body).is_err());
+        }
+
+        // A user-provided legacy secret need not be base64 after the prefix.
+        for secret in ["polar_whs_abc", "whsec_not base64!"] {
+            let headers = signed_headers(&normalize_polar_webhook_secret(secret), body);
+            assert!(verify_webhook(secret, &headers, body).is_ok());
+        }
+    }
+
+    #[test]
+    fn verify_never_uses_an_empty_standard_key() {
+        let headers = signed_headers("whsec_AA==", b"{}");
+        assert!(verify_webhook("whsec_", &headers, b"{}").is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! external effects here: enqueue an outbox entry in this transaction instead.
 //! An action row lock serializes attempts; the mutation and result commit together.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -185,8 +185,33 @@ pub enum Error {
     Attempt(&'static str),
 }
 
+impl Error {
+    /// The caller only learns that storage failed; the cause is for the host's log.
+    /// Never the message: PostgreSQL and the host's resolver may quote stored data.
+    fn log_cause(&self) {
+        let Self::Storage(error) = self else { return };
+        let cause = match error {
+            sqlx::Error::Database(_) => "database",
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) => "connection",
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => "pool",
+            sqlx::Error::RowNotFound => "row_not_found",
+            sqlx::Error::Encode(_) | sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => {
+                "encoding"
+            }
+            _ => "other",
+        };
+        let sqlstate = error.as_database_error().and_then(|error| error.code());
+        tracing::error!(
+            cause,
+            sqlstate = sqlstate.as_deref(),
+            "Agent action storage failed"
+        );
+    }
+}
+
 impl From<Error> for ToolError {
     fn from(error: Error) -> Self {
+        error.log_cause();
         let code = match error {
             Error::Unavailable => "unavailable",
             Error::Conflict => "conflict",
@@ -317,7 +342,7 @@ impl Actions {
 
     /// Agent read path: scope by user AND tenant AND client, even for a guessed UUID.
     pub async fn get(&self, principal: &Principal, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = self.record(id).await?;
+        let row = record(&mut *self.pool.acquire().await?, id).await?;
         if !row.identity().matches(principal)
             || !self
                 .entries
@@ -331,32 +356,11 @@ impl Actions {
 
     /// Host-authenticated reviewer read path. Identity must come from browser auth.
     pub async fn review(&self, reviewer: &Reviewer, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = self.record(id).await?;
+        let row = record(&mut *self.pool.acquire().await?, id).await?;
         if row.user_id != reviewer.user_id || row.tenant_id != reviewer.tenant_id {
             return Err(Error::Unavailable);
         }
         Ok(row)
-    }
-
-    /// One snapshot, so status and result always agree. Uses the database clock,
-    /// like `decide`/`execute`. A final attempt that timed out or crashed never
-    /// reaches `execute`'s failure path, so the queue's status fills in.
-    async fn record(&self, id: Uuid) -> Result<RequestRecord, Error> {
-        let row = sqlx::query(
-            "SELECT a.*, CASE WHEN a.status='pending' AND a.expires_at <= clock_timestamp() THEN 'expired' \
-             WHEN a.status='queued' AND j.status IN ('running','failed') THEN j.status \
-             ELSE a.status END AS effective_status \
-             FROM agent_actions a LEFT JOIN background_jobs j ON j.dedupe_key=$2 WHERE a.id=$1",
-        )
-        .bind(id)
-        .bind(job_key(id))
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Unavailable)?;
-        Ok(RequestRecord {
-            status: row.try_get("effective_status")?,
-            ..RequestRecord::from_row(&row)?
-        })
     }
 
     /// Human decision, outside MCP. Approval + queue insert commit together.
@@ -483,7 +487,8 @@ impl Actions {
             _ => None,
         };
         sqlx::query(
-            "UPDATE agent_actions SET status=$2,reviewed_by=$3,reviewed_at=NOW(),allowance_id=$4 WHERE id=$1",
+            "UPDATE agent_actions SET status=$2,reviewed_by=$3,reviewed_at=NOW(),allowance_id=$4, \
+             finished_at=CASE WHEN $2='queued' THEN NULL ELSE NOW() END WHERE id=$1",
         )
         .bind(id)
         .bind(status)
@@ -538,6 +543,7 @@ impl Actions {
         // Attempts are counted at claim, so this is the final one once they meet.
         let last = job.attempts >= job.max_attempts;
         self.execute(id, resolver, last).await.map_err(|error| {
+            error.log_cause();
             oxidt_jobs::JobFailure::Safe(match error {
                 Error::Attempt(code) => code,
                 _ => "Agent action attempt failed",
@@ -651,6 +657,54 @@ impl Actions {
     }
 }
 
+/// One snapshot, so status and result always agree. Uses the database clock,
+/// like `decide`/`execute`. A final attempt that timed out or crashed never
+/// reaches `execute`'s failure path, so the queue's status fills in. Takes no
+/// row lock: a running attempt holds it until its handler is done.
+async fn record(connection: &mut PgConnection, id: Uuid) -> Result<RequestRecord, Error> {
+    let row = sqlx::query(
+        "SELECT a.*, CASE WHEN a.status='pending' AND a.expires_at <= clock_timestamp() THEN 'expired' \
+         WHEN a.status='queued' AND j.status IN ('running','failed') THEN j.status \
+         ELSE a.status END AS effective_status \
+         FROM agent_actions a LEFT JOIN background_jobs j ON j.dedupe_key=$2 WHERE a.id=$1",
+    )
+    .bind(id)
+    .bind(job_key(id))
+    .fetch_optional(connection)
+    .await?
+    .ok_or(Error::Unavailable)?;
+    Ok(RequestRecord {
+        status: row.try_get("effective_status")?,
+        ..RequestRecord::from_row(&row)?
+    })
+}
+
+/// JSON text that JSONB returns as the same `Value`. JSONB drops exponents, so a
+/// float written as `1e16` would come back as an integer; `.0` keeps it a float.
+fn exact_json(value: &Value) -> Result<String, sqlx::Error> {
+    struct Exact;
+    impl serde_json::ser::Formatter for Exact {
+        fn write_f64<W: ?Sized + io::Write>(
+            &mut self,
+            writer: &mut W,
+            value: f64,
+        ) -> io::Result<()> {
+            if value.fract() == 0.0 {
+                write!(writer, "{value}.0")
+            } else {
+                write!(writer, "{value}")
+            }
+        }
+    }
+    let mut json = Vec::new();
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut json, Exact,
+        ))
+        .map_err(|error| sqlx::Error::Encode(error.into()))?;
+    String::from_utf8(json).map_err(|error| sqlx::Error::Encode(error.into()))
+}
+
 fn job_key(id: Uuid) -> String {
     format!("oxidt-agent:{id}")
 }
@@ -741,16 +795,14 @@ async fn submit(
     };
     // The allowance stands in for the requesting user's own review.
     let reviewed_by = allowance_id.map(|_| &principal.user_id);
-    let inserted = sqlx::query("INSERT INTO agent_actions (id,user_id,tenant_id,client_id,grant_id,name,definition,arguments,status,reviewed_by,reviewed_at,allowance_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $10::TEXT IS NULL THEN NULL ELSE NOW() END,$11) ON CONFLICT (id) DO NOTHING")
-        .bind(id).bind(&principal.user_id).bind(&principal.tenant_id).bind(&principal.client_id).bind(&principal.grant_id).bind(&capability.name).bind(definition).bind(&arguments).bind(status).bind(reviewed_by).bind(allowance_id)
+    let inserted = sqlx::query("INSERT INTO agent_actions (id,user_id,tenant_id,client_id,grant_id,name,definition,arguments,status,reviewed_by,reviewed_at,allowance_id) VALUES ($1,$2,$3,$4,$5,$6,$7::JSONB,$8::JSONB,$9,$10,CASE WHEN $10::TEXT IS NULL THEN NULL ELSE NOW() END,$11) ON CONFLICT (id) DO NOTHING")
+        .bind(id).bind(&principal.user_id).bind(&principal.tenant_id).bind(&principal.client_id).bind(&principal.grant_id).bind(&capability.name).bind(exact_json(definition)?).bind(exact_json(&arguments)?).bind(status).bind(reviewed_by).bind(allowance_id)
         .execute(&mut *tx).await?.rows_affected();
-    let row: RequestRecord = sqlx::query_as("SELECT * FROM agent_actions WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let row = record(&mut tx, id).await?;
     if !row.identity().matches(&principal) {
         return Err(Error::Unavailable);
     }
+    // Not in SQL: JSONB equality cannot tell 1 from 1.0, but a handler can.
     if row.name != capability.name || row.definition != *definition || row.arguments != arguments {
         return Err(Error::Conflict);
     }

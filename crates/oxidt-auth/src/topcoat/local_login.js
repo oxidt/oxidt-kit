@@ -317,6 +317,9 @@
     try {
       const resp = await postJson("/auth/session/captcha/verify", { captcha_token: token });
       if (resp.success) {
+        // The token is spent. A fresh one lets Back and another address
+        // verify again instead of failing on the consumed challenge.
+        resetCaptcha();
         showError(null);
         show("otp");
         setLoading(false);

@@ -3,7 +3,9 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use bytes::Bytes;
-use reqwest::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
 use reqwest::{Method, Response, StatusCode};
 use secrecy::ExposeSecret;
 use url::Url;
@@ -20,9 +22,16 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const MAX_PRESIGN: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `DeleteObjects` takes at most 1000 keys per request.
 const DELETE_BATCH: usize = 1000;
+/// An upload over this size that ran out of time is not repeated: it had plenty.
+const MAX_REPEATED_UPLOAD: usize = 1024 * 1024;
+/// The slowest upload, in bytes per second, that is still given time.
+const MIN_UPLOAD_RATE: f64 = 128.0 * 1024.0;
 
 struct Inner {
     http: reqwest::Client,
+    /// Without a read timeout: reqwest starts that clock with the request, so
+    /// it would cut off an upload that is still being sent.
+    upload_http: reqwest::Client,
     config: S3Config,
     /// Bucket root for signed requests, with a trailing slash.
     api_base: String,
@@ -56,13 +65,19 @@ impl S3Client {
     pub fn new(config: S3Config) -> Result<Self> {
         config.validate()?;
         let (api_base, public_base) = config.resolve_bases()?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout)
-            .build()?;
+        // A redirect is never S3's answer to use: the signature covers the
+        // host, and a proxy's login page would pass for the object.
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(config.connect_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let http = builder().read_timeout(config.read_timeout).build()?;
+        let upload_http = builder().build()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
+                upload_http,
                 config,
                 api_base,
                 public_base,
@@ -131,7 +146,9 @@ impl S3Client {
     }
 
     /// Size, content type and ETag without the body. [`Error::NotFound`] if
-    /// the object does not exist.
+    /// the object does not exist, and also if the bucket does not: the answer
+    /// to a `HEAD` has no body to tell them apart.
+    /// [`verify_connection`](Self::verify_connection) finds a missing bucket.
     pub async fn head(&self, key: &str) -> Result<ObjectMeta> {
         let url = self.object_url(key)?;
         let resp = self
@@ -153,9 +170,10 @@ impl S3Client {
         })
     }
 
-    /// `Ok(false)` only for a definite 404. Any other failure is an error,
-    /// never a silent "no" — a guard that must not overwrite existing data
-    /// can rely on it.
+    /// `Ok(false)` only for a definite 404, be it for the object or its bucket
+    /// (see [`head`](Self::head)). Any other failure is an error, never a
+    /// silent "no" — a guard that must not overwrite existing data can rely on
+    /// it.
     pub async fn exists(&self, key: &str) -> Result<bool> {
         match self.head(key).await {
             Ok(_) => Ok(true),
@@ -201,7 +219,7 @@ impl S3Client {
                 .send(Method::POST, url, headers, Bytes::from(body))
                 .await?;
             let resp = ensure_success(resp, None).await?;
-            let failed = xml::delete_errors(&resp.text().await?);
+            let failed = xml::delete_errors(&resp.text().await?)?;
             if !failed.is_empty() {
                 return Err(Error::DeleteFailed {
                     failed: failed
@@ -250,10 +268,17 @@ impl S3Client {
                 .await?;
             let resp = ensure_success(resp, None).await?;
             let page = xml::parse_list(&resp.text().await?)?;
-            objects.extend(page.objects.into_iter().map(|o| ListedObject {
-                key: self.inner.config.strip_prefix(o.key),
-                ..o
-            }));
+            // The prefix's own folder marker (`app/`, as consoles create it)
+            // strips to nothing: not a key of the app, and no call takes it.
+            objects.extend(
+                page.objects
+                    .into_iter()
+                    .map(|o| ListedObject {
+                        key: self.inner.config.strip_prefix(o.key),
+                        ..o
+                    })
+                    .filter(|o| !o.key.is_empty()),
+            );
             match page.next {
                 Some(next) => token = Some(next),
                 None => return Ok(objects),
@@ -279,16 +304,7 @@ impl S3Client {
         );
         let resp = self.send(Method::PUT, url, headers, Bytes::new()).await?;
         let resp = ensure_success(resp, Some(src_key)).await?;
-        // A copy that fails after the 200 header is sent comes back as an
-        // <Error> body with a 200 status.
-        let body = resp.text().await?;
-        if let (Some(code), message) = xml::parse_error(&body) {
-            return Err(Error::Status {
-                status: 200,
-                code: Some(code),
-                message: message.unwrap_or_default(),
-            });
-        }
+        xml::check_copy(&resp.text().await?)?;
         tracing::debug!(src_key, dst_key, "copied object");
         Ok(())
     }
@@ -398,18 +414,26 @@ impl S3Client {
                 &creds,
                 SystemTime::now(),
             );
-            let mut req = self
-                .inner
-                .http
-                .request(method.clone(), url.clone())
-                .headers(signed);
-            if !body.is_empty() {
-                req = req.body(body.clone());
-            }
+            let req = if body.is_empty() {
+                let req = self.inner.http.request(method.clone(), url.clone());
+                // Without a body reqwest sends no length, and S3 answers 411.
+                if method == Method::PUT {
+                    req.header(CONTENT_LENGTH, 0)
+                } else {
+                    req
+                }
+            } else {
+                let sending = Duration::from_secs_f64(body.len() as f64 / MIN_UPLOAD_RATE);
+                self.inner
+                    .upload_http
+                    .request(method.clone(), url.clone())
+                    .timeout(self.inner.config.read_timeout.saturating_add(sending))
+                    .body(body.clone())
+            };
 
-            let result = req.send().await;
+            let result = req.headers(signed).send().await;
             let retryable = match &result {
-                Err(_) => true,
+                Err(e) => body.len() <= MAX_REPEATED_UPLOAD || !e.is_timeout() || e.is_connect(),
                 Ok(resp) => {
                     resp.status().is_server_error()
                         || resp.status() == StatusCode::TOO_MANY_REQUESTS
@@ -477,7 +501,7 @@ async fn ensure_success(resp: Response, key: Option<&str>) -> Result<Response> {
     let body = resp.text().await.unwrap_or_default();
     let (code, message) = xml::parse_error(&body);
     Err(match (status.as_u16(), key) {
-        (404, Some(key)) => Error::NotFound {
+        (404, Some(key)) if code.as_deref() != Some("NoSuchBucket") => Error::NotFound {
             key: key.to_string(),
         },
         (401 | 403, _) => Error::AccessDenied {

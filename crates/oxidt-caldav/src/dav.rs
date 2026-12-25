@@ -16,6 +16,16 @@ const TIMEOUTS: Timeouts = Timeouts {
 /// fits thousands of objects in one REPORT while keeping a hostile server
 /// from filling memory.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// The most attributes one XML element may carry, and the most namespace
+/// prefixes that may be in scope at once. Real answers use a handful of each.
+/// The parser's work grows with the square of the first and its memory with the
+/// second times the elements, so without a limit [`MAX_BODY`] bytes can keep
+/// it busy for a minute or fill gigabytes.
+const MAX_ATTRIBUTES: usize = 64;
+const MAX_PREFIXES: usize = 64;
+/// The most bytes a prefix's namespace name may have. The parser compares the
+/// names for each pair of an element's attributes.
+const MAX_NAMESPACE: usize = 1024;
 const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 const APPLE: &str = "http://apple.com/ns/ical/";
@@ -159,18 +169,21 @@ pub fn resource_url(collection: &Url, uid: &str) -> Result<Url, Error> {
 /// Check that `url` is a WebDAV collection the account can reach — a folder to
 /// write files into. Returns it with a trailing slash.
 pub async fn validate_folder(account: &Account, url: &str) -> Result<Url, Error> {
-    let url = if url.ends_with('/') {
-        url.to_string()
-    } else {
-        format!("{url}/")
-    };
-    let url = check_url(&url, &UrlPolicy::default())?;
+    let url = folder_url(url)?;
     let (status, body) = propfind(account, &url, "0", RESOURCETYPE).await?;
     let folder = multistatus(status, &body)?.into_iter().next();
     if !folder.is_some_and(|r| r.collection) {
         return Err(Error::NotACollection);
     }
     Ok(url)
+}
+
+/// `url` with a trailing slash. Trimmed first, as [`check_url`] would: a slash
+/// put after a pasted line break or space names another folder.
+fn folder_url(url: &str) -> Result<Url, Error> {
+    let url = url.trim();
+    let slash = if url.ends_with('/') { "" } else { "/" };
+    Ok(check_url(&format!("{url}{slash}"), &UrlPolicy::default())?)
 }
 
 /// A client for `url`'s host alone, pinned to its checked addresses. Built per
@@ -430,10 +443,82 @@ fn text_of(node: roxmltree::Node) -> String {
         .collect()
 }
 
+/// Whether `xml` stays within [`MAX_ATTRIBUTES`], [`MAX_PREFIXES`] and
+/// [`MAX_NAMESPACE`]. Reads tags the way the parser does; where the two could
+/// part, the document is malformed and the parser stops there.
+fn within_limits(xml: &str) -> bool {
+    // The prefixes in scope, and how many there were outside each open element.
+    let (mut prefixes, mut open_elements) = (Vec::new(), Vec::new());
+    let mut rest = xml;
+    while let Some((_, markup)) = rest.split_once('<') {
+        rest = markup;
+        // Comments, CDATA and instructions may hold anything up to their end.
+        let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .iter()
+            .find_map(|(open, close)| Some((markup.strip_prefix(open)?, close)));
+        if let Some((inside, close)) = skipped {
+            rest = inside.split_once(close).map_or("", |(_, after)| after);
+            continue;
+        }
+        let outside = prefixes.len();
+        let (mut quote, mut attributes) = (None, 0);
+        let (mut declares, mut value) = (false, 0);
+        for (at, c) in markup.char_indices() {
+            match (quote, c) {
+                // Never inside a tag, quoted or not: the parser stops here.
+                (_, '<') => return true,
+                (Some(open), _) if open == c => {
+                    if declares && at - value > MAX_NAMESPACE {
+                        return false;
+                    }
+                    quote = None;
+                }
+                (Some(_), _) => {}
+                (None, '"' | '\'') => (quote, value) = (Some(c), at + 1),
+                (None, '=') => {
+                    attributes += 1;
+                    let name = markup[..at]
+                        .trim_end()
+                        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                        .next()
+                        .unwrap_or_default();
+                    declares = name.starts_with("xmlns:");
+                    if declares && !prefixes.contains(&name) {
+                        prefixes.push(name);
+                    }
+                    if attributes > MAX_ATTRIBUTES || prefixes.len() > MAX_PREFIXES {
+                        return false;
+                    }
+                }
+                (None, '>') => {
+                    if markup.starts_with('/') {
+                        prefixes.truncate(open_elements.pop().unwrap_or_default());
+                    } else if markup[..at].ends_with('/') {
+                        prefixes.truncate(outside);
+                    } else {
+                        open_elements.push(outside);
+                    }
+                    rest = &markup[at..];
+                    break;
+                }
+                (None, _) => {}
+            }
+        }
+    }
+    true
+}
+
 /// Parse a WebDAV multistatus, reading only properties from 200 propstats.
 fn parse_multistatus(xml: &str) -> Option<Vec<Resource>> {
+    if !within_limits(xml) {
+        return None;
+    }
     let doc = roxmltree::Document::parse(xml).ok()?;
-    let responses = doc.descendants().filter(|n| is(n, DAV, "response"));
+    // Only the root's own: nested ones would each be read again by the outer.
+    let responses = doc
+        .root_element()
+        .children()
+        .filter(|n| is(n, DAV, "response"));
     Some(
         responses
             .map(|response| {
@@ -562,6 +647,106 @@ mod tests {
             multistatus(StatusCode::FORBIDDEN, ""),
             Err(Error::Status { code: 403, .. })
         ));
+    }
+
+    #[test]
+    fn a_hostile_multistatus_is_refused_before_it_exhausts_the_parser() {
+        let many = |n: usize, attribute: &str| -> String {
+            (0..n)
+                .map(|i| attribute.replace('#', &i.to_string()))
+                .collect()
+        };
+        // Elements nested without end: closed properly, so only depth is odd.
+        let deep = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
+        assert_eq!(parse_multistatus(&deep), Some(vec![]));
+
+        for hostile in [
+            format!("<a {}/>", many(65, "a#='' ")),
+            format!("<a {}/>", many(65, "xmlns:n#='u' ")),
+            // Prefixes spread over nested elements, `=` spaced out, and a `/>`
+            // inside a value; closed siblings give none of them back.
+            format!("<a>{}</a>", many(65, "<b xmlns:n# = \"u/>\"><c/><c></c>")),
+            // Few attributes, but long names to compare for each pair.
+            format!("<a xmlns:n='{}'/>", "u".repeat(1025)),
+            // Things that look like the start of a value or of a tag's end.
+            format!("<a><!-- ' --><b {}/></a>", many(65, "a#='' ")),
+            format!("<a><!--> <x y=' --><b {}/></a>", many(65, "a#='' ")),
+            format!("<a><![CDATA[<x y=']]><b {}/></a>", many(65, "a#='' ")),
+            format!("<?x y='?><a {}/>", many(65, "a#='' ")),
+        ] {
+            assert!(!within_limits(&hostile), "{hostile}");
+        }
+        // Unfinished tags are the parser's to refuse, and are not rescanned.
+        let started = std::time::Instant::now();
+        assert_eq!(parse_multistatus(&"<a ".repeat(500_000)), None);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+
+        // Text is not markup: an Outlook body declares dozens of prefixes.
+        let html = many(200, "xmlns:n#=\"u\" ");
+        for text in [
+            format!("<a>&lt;html {html}></a>"),
+            format!("<a><![CDATA[<html {html}>]]></a>"),
+            format!("<a {}/>", many(64, "a#='' ")),
+        ] {
+            assert_eq!(parse_multistatus(&text), Some(vec![]), "{text}");
+        }
+    }
+
+    #[test]
+    fn prefixes_count_only_while_they_are_in_scope() {
+        // Each entry names its own prefix, as a generated answer may.
+        let entries: String = (0..200)
+            .map(|i| {
+                format!(
+                    "<n{i}:response xmlns:n{i}=\"DAV:\"><n{i}:href>/{i}</n{i}:href>\
+                     <x:y xmlns:x{i}='u' xmlns:x='u'/></n{i}:response>"
+                )
+            })
+            .collect();
+        let found = parse_multistatus(&format!(
+            "<multistatus xmlns=\"DAV:\">{entries}</multistatus>"
+        ));
+        let hrefs: Vec<_> = found.unwrap().into_iter().map(|r| r.href).collect();
+        assert_eq!(hrefs, (0..200).map(|i| format!("/{i}")).collect::<Vec<_>>());
+
+        // Declared again further in, it is still one prefix.
+        let again = format!(
+            "{}{}",
+            "<d:a xmlns:d='DAV:'>".repeat(65),
+            "</d:a>".repeat(65)
+        );
+        assert_eq!(parse_multistatus(&again), Some(vec![]));
+    }
+
+    #[test]
+    fn a_response_inside_another_is_not_read_again() {
+        // Otherwise each of n levels copies all the text below it.
+        let (open, close) = (
+            "<response><propstat><status>HTTP/1.1 200 OK</status><prop><c:calendar-data>",
+            "</c:calendar-data></prop></propstat></response>",
+        );
+        let xml = format!(
+            "<multistatus xmlns=\"DAV:\" xmlns:c=\"{CALDAV}\">{}text{}</multistatus>",
+            open.repeat(100),
+            close.repeat(100)
+        );
+        assert_eq!(parse_multistatus(&xml).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pasted_folder_keeps_its_address_whatever_surrounds_it() {
+        for pasted in [
+            "https://dav.example.com/notes",
+            "https://dav.example.com/notes/",
+            " https://dav.example.com/notes \n",
+            "https://dav.example.com/notes/\n",
+        ] {
+            assert_eq!(
+                folder_url(pasted).unwrap().as_str(),
+                "https://dav.example.com/notes/",
+                "{pasted:?}"
+            );
+        }
     }
 
     #[test]

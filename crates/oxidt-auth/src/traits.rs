@@ -15,6 +15,13 @@ pub trait AuthUserStore: Send + Sync + 'static {
     async fn get_user_by_sub(&self, sub: &str) -> AuthResult<Option<AuthUser>>;
 
     /// Find a user by email address.
+    ///
+    /// Every login looks for the lowercase address, an identity-provider login
+    /// for the provider's own spelling before that. A row an older release
+    /// stored in mixed case is therefore missed when the address arrives in
+    /// another case, and a second account can be created.
+    /// To close that, lowercase the stored addresses, or compare
+    /// case-insensitively here and prefer the exact match when there are two.
     async fn get_user_by_email(&self, email: &str) -> AuthResult<Option<AuthUser>>;
 
     /// Find a user by the store's own id (`AuthUser.id`).

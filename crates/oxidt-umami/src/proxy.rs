@@ -17,7 +17,7 @@
 //! production statistics.
 
 use std::net::SocketAddr;
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -34,6 +34,18 @@ const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Generous for a tracker beacon, which runs a few hundred bytes.
 const MAX_EVENT_BYTES: usize = 64 * 1024;
+
+/// A hanging Umami must not hold this server's requests, nor a page: a deferred
+/// script delays `DOMContentLoaded` until it arrives.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shared, so beacons reuse connections.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(UPSTREAM_TIMEOUT)
+        .build()
+        .expect("the default TLS backend loads")
+});
 
 static SCRIPT_CACHE: RwLock<Option<(String, Instant)>> = RwLock::new(None);
 
@@ -77,10 +89,12 @@ pub async fn script() -> Response {
         }
         // Serve a stale copy rather than nothing: analytics being briefly wrong
         // beats an error in the console of every page on the site.
-        Err(e) => match SCRIPT_CACHE.read().ok().and_then(|c| c.clone()) {
-            Some((body, _)) => {
+        Err(e) => match SCRIPT_CACHE.write().ok().as_mut().and_then(|c| c.as_mut()) {
+            Some((body, at)) => {
                 tracing::warn!(error = %e, "umami script refresh failed; serving stale copy");
-                js(body)
+                // Not every visitor waits for the next failure: try again in an hour.
+                *at = Instant::now();
+                js(body.clone())
             }
             None => {
                 tracing::warn!(error = %e, "umami script unavailable");
@@ -91,7 +105,9 @@ pub async fn script() -> Response {
 }
 
 async fn fetch_script(host: &str) -> Result<String, reqwest::Error> {
-    reqwest::get(format!("{host}/script.js"))
+    CLIENT
+        .get(format!("{host}/script.js"))
+        .send()
         .await?
         .error_for_status()?
         .text()
@@ -109,7 +125,10 @@ pub async fn collect(incoming: Request) -> Response {
     let Some(host) = host() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    forward(&host, incoming).await
+}
 
+async fn forward(host: &str, incoming: Request) -> Response {
     // Read `ConnectInfo` out of the extensions rather than extracting it: a
     // server mounted with `into_make_service` attaches none, and `ConnectInfo`
     // as a required extractor 500s every beacon. Behind a reverse proxy the
@@ -127,8 +146,7 @@ pub async fn collect(incoming: Request) -> Response {
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
 
-    let client = reqwest::Client::new();
-    let mut request = client
+    let mut request = CLIENT
         .post(format!("{host}/api/send"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
@@ -141,6 +159,12 @@ pub async fn collect(incoming: Request) -> Response {
     // recorded as an unknown client.
     if let Some(ua) = headers.get(header::USER_AGENT) {
         request = request.header(header::USER_AGENT, ua);
+    }
+
+    // The tracker hands back the token of the previous answer. Without it Umami
+    // starts a new visit at every full hour, in the middle of one.
+    if let Some(cache) = headers.get("x-umami-cache") {
+        request = request.header("x-umami-cache", cache);
     }
 
     match request.send().await {
@@ -220,5 +244,49 @@ mod tests {
     #[test]
     fn no_header_and_no_peer_is_not_an_error() {
         assert_eq!(forwarded_for(&HeaderMap::new(), None), None);
+    }
+
+    /// Serves `app` as the Umami host and returns its base URL.
+    async fn upstream(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        host
+    }
+
+    #[tokio::test]
+    async fn a_beacon_carries_the_visit_and_nothing_private() {
+        let echo = |headers: HeaderMap| async move {
+            let names = ["x-umami-cache", "user-agent", "x-forwarded-for", "cookie"];
+            names
+                .map(|name| headers.get(name).map_or("-", |v| v.to_str().unwrap()))
+                .join("|")
+        };
+        let host = upstream(Router::new().route("/api/send", post(echo))).await;
+        let beacon = Request::post("/api/send")
+            .header("x-umami-cache", "visit-token")
+            .header("user-agent", "Browser")
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("cookie", "session=secret")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = forward(&host, beacon).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024).await;
+        assert_eq!(&body.unwrap()[..], b"visit-token|Browser|203.0.113.9|-");
+    }
+
+    #[tokio::test]
+    async fn a_hanging_umami_does_not_hold_a_request() {
+        let hang = || async { std::future::pending::<StatusCode>().await };
+        let host = upstream(Router::new().fallback(hang)).await;
+        let calls = async {
+            let beacon = Request::post("/api/send").body("{}".into()).unwrap();
+            tokio::join!(forward(&host, beacon), fetch_script(&host))
+        };
+        let (beacon, script) = tokio::time::timeout(Duration::from_secs(10), calls)
+            .await
+            .expect("still waiting for umami");
+        assert_eq!(beacon.status(), StatusCode::NO_CONTENT);
+        assert!(script.is_err());
     }
 }

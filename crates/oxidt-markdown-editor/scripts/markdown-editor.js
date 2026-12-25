@@ -121,6 +121,15 @@ export const wikiLinkField = StateField.define({
     },
 });
 
+/// The address a `URL` node names, without its `<…>` and backslash escapes.
+const address = (state, url) => state.sliceDoc(url.from, url.to)
+    .replace(/^<(.*)>$/, "$1").replace(/\\([!-/:-@[-`{-~])/g, "$1");
+
+/// Whether opening `href` could run script. The text may be someone else's.
+function runsScript(href) {
+    try { return /^(javascript|vbscript|data):$/.test(new URL(href, "https://localhost").protocol); } catch { return false; }
+}
+
 const literal = new Set(["InlineCode", "FencedCode", "CodeBlock", "HTMLBlock", "HTMLTag", "URL", "Image", "Autolink", "Comment", "CommentBlock", "ProcessingInstruction"]);
 
 /// The `[[target|label]]` links on the lines from `from` to `to`, outside code, HTML,
@@ -167,14 +176,14 @@ class Bullet extends WidgetType {
 
 // Ticking the box rewrites the marker in the Markdown, as typing would.
 class TaskBox extends WidgetType {
-    constructor(checked) { super(); this.checked = checked; }
-    eq(other) { return other.checked === this.checked; }
+    constructor(checked, locked) { super(); this.checked = checked; this.locked = locked; }
+    eq(other) { return other.checked === this.checked && other.locked === this.locked; }
     toDOM(view) {
         const box = document.createElement("input");
         box.type = "checkbox";
         box.className = "md-task";
         box.checked = this.checked;
-        box.disabled = view.state.readOnly;
+        box.disabled = this.locked;
         box.addEventListener("mousedown", event => event.preventDefault());
         box.addEventListener("click", event => {
             event.preventDefault();
@@ -238,6 +247,7 @@ function activeLines(state, focused) {
 export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.length }]) {
     const result = [];
     const active = activeLines(state, focused);
+    const locked = state.readOnly || !state.facet(EditorView.editable);
     const editing = (from, to) => active.some(range => from <= range.to && to >= range.from);
     const mark = (from, to, className) => {
         if (from < to) result.push(Decoration.mark({ class: className }).range(from, to));
@@ -280,7 +290,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
                 const close = node.getChildren("LinkMark").find(mark => state.sliceDoc(mark.from, mark.to) === "]");
                 if (url && close && !editing(from, to)) {
                     const alt = state.sliceDoc(from + 2, close.from);
-                    result.push(Decoration.replace({ widget: new ImageWidget(state.sliceDoc(url.from, url.to), alt) }).range(from, to));
+                    result.push(Decoration.replace({ widget: new ImageWidget(address(state, url), alt) }).range(from, to));
                 }
                 return false;
             }
@@ -318,7 +328,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
                 }
             } else if (name === "TaskMarker") {
                 const checked = state.sliceDoc(from + 1, from + 2) !== " ";
-                if (!editing(from, to)) result.push(Decoration.replace({ widget: new TaskBox(checked) }).range(from, to));
+                if (!editing(from, to)) result.push(Decoration.replace({ widget: new TaskBox(checked, locked) }).range(from, to));
                 // The text after the marker, without the space between them.
                 if (checked) mark(state.sliceDoc(to, to + 1) === " " ? to + 1 : to, node.parent.to, "md-task-done");
             } else if (name === "Blockquote") {
@@ -339,7 +349,6 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
     if (resolved) {
         const covered = [];
         const seen = new Set();
-        const editable = !state.readOnly && state.facet(EditorView.editable);
         for (const range of ranges) for (const link of wikiLinks(state, range.from, range.to)) {
             if (seen.has(link.from)) continue;
             seen.add(link.from);
@@ -348,7 +357,7 @@ export function decorations(state, focused, ranges = [{ from: 0, to: state.doc.l
             if (focused && within(state, link.from, link.to)) {
                 mark(link.from, link.to, "md-link");
             } else {
-                const widget = new WikiLinkWidget(link.label || answer.title, answer.href, link.target, editable ? openHint : "");
+                const widget = new WikiLinkWidget(link.label || answer.title, answer.href, link.target, locked ? "" : openHint);
                 covered.push(Decoration.replace({ widget }).range(link.from, link.to));
             }
         }
@@ -423,6 +432,7 @@ const livePreview = ViewPlugin.fromClass(class {
     constructor(view) { this.decorations = decorations(view.state, view.hasFocus, view.visibleRanges); }
     update(update) {
         if (update.docChanged || update.selectionSet || update.viewportChanged || update.focusChanged ||
+            update.startState.readOnly !== update.state.readOnly ||
             syntaxTree(update.startState) !== syntaxTree(update.state) ||
             update.state.field(wikiLinkField, false) !== update.startState.field(wikiLinkField, false)) {
             this.decorations = decorations(update.state, update.view.hasFocus, update.view.visibleRanges);
@@ -607,7 +617,8 @@ function linkAt(state, pos) {
         if (node.name === "Image") return null;
         if (node.name === "Link") {
             const url = node.getChild("URL");
-            return url ? { kind: "link", target: null, href: state.sliceDoc(url.from, url.to) } : null;
+            if (!url) return null;
+            return { kind: "link", target: null, href: address(state, url) };
         }
     }
     return null;
@@ -635,6 +646,7 @@ function activateLink(textarea, event, view) {
         link = pos == null ? null : linkAt(view.state, pos);
     }
     if (!link) return false;
+    if (runsScript(link.href)) link.href = null;
     const claimed = !textarea.dispatchEvent(new CustomEvent("markdown-link", { bubbles: true, cancelable: true, detail: link }));
     if (claimed) event.preventDefault();
     return claimed;
@@ -766,22 +778,28 @@ export function mountEditor(textarea, host) {
     const focus = event => { event.preventDefault(); view.focus(); };
     textarea.addEventListener("invalid", focus);
     labels.forEach(label => label.addEventListener("click", focus));
+    // Offsets count a line break as one character, as `textarea.value` does.
+    const breaks = text => text.replace(/\r\n?/g, "\n");
+    const inText = (from, to) => Number.isInteger(from) && Number.isInteger(to) && 0 <= from && from <= to && to <= view.state.doc.length;
     const api = {
         setValue(value, notify = true) {
+            value = breaks(value);
             notifying = notify;
             try {
                 if (value !== view.state.doc.toString()) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value }, annotations: isolateHistory.of("full") });
             } finally { notifying = true; }
         },
         insert(at, text) {
-            if (locked()) return false;
+            if (locked() || !inText(at, at)) return false;
+            text = breaks(text);
             const before = view.state.doc;
             view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, scrollIntoView: true, userEvent: "input.paste", annotations: isolateHistory.of("full") });
             view.focus();
             return view.state.doc !== before;
         },
         replace(from, to, text) {
-            if (locked() || from < 0 || to < from || to > view.state.doc.length) return false;
+            if (locked() || !inText(from, to)) return false;
+            text = breaks(text);
             const length = view.state.doc.length - (to - from) + text.length;
             if (textarea.maxLength >= 0 && length > textarea.maxLength && length > view.state.doc.length) return false;
             view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true, userEvent: "input", annotations: isolateHistory.of("full") });

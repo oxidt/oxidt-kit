@@ -93,7 +93,9 @@ target to `{ title, href }`, or `null` when it resolves to nothing.
 Cmd/Ctrl+click while editing, or a plain click when read-only, on a shown
 `[[link]]`, its source, or a Markdown link with a destination sends
 `markdown-link` with `{ kind: "wiki" | "link", target, href }` (`target` is
-the `[[…]]` target; `href` is the host's answer or the link's destination).
+the `[[…]]` target; `href` is the host's answer or the link's destination, or
+`null` when either is a `javascript:`, `vbscript:` or `data:` one: it may be
+someone else's, and opening it would run their script in your page).
 Call `preventDefault()` to claim it: the click then does nothing else.
 
 ```js
@@ -206,8 +208,8 @@ editor.show(true);                   // show and focus
 ```
 
 The API is absent until the module loads; retain the textarea fallback.
-`insert` and `replace` return `false` when the field is disabled, readonly, or the text
-would exceed `maxlength`. `positionAt(event)` maps a drop's client coordinates
+`insert` and `replace` return `false` when the field is disabled, readonly, the offset is
+outside the text, or the text would exceed `maxlength`. `positionAt(event)` maps a drop's client coordinates
 to a document offset. Native `required`, `maxlength`, `disabled` (including a
 disabled fieldset), `readonly`, `placeholder`, labels and form reset are
 supported; `aria-invalid` and `aria-describedby` carry over to the editor. Server validation remains the application's responsibility.

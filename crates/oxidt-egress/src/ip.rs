@@ -6,7 +6,8 @@ use std::net::IpAddr;
 /// IPv4: private, loopback, link-local (cloud metadata lives at
 /// 169.254.169.254), broadcast, unspecified, documentation, `0.0.0.0/8`,
 /// multicast and reserved (`224.0.0.0/3`), carrier-grade NAT `100.64.0.0/10`,
-/// IETF protocol assignments `192.0.0.0/24` and benchmarking `198.18.0.0/15`.
+/// IETF protocol assignments `192.0.0.0/24`, benchmarking `198.18.0.0/15` and
+/// the retired 6to4 relays `192.88.99.0/24`.
 ///
 /// IPv6: anything outside global unicast `2000::/3` (which excludes loopback,
 /// unspecified, unique-local, link-local and multicast), plus `2001::/23`
@@ -35,6 +36,9 @@ pub fn is_forbidden(ip: IpAddr) -> bool {
                 || (a == 192 && b == 0 && c == 0)
                 // 198.18.0.0/15, benchmarking — `is_benchmarking` is unstable.
                 || (a == 198 && (b == 18 || b == 19))
+                // 192.88.99.0/24, 6to4 relay anycast (deprecated, RFC 7526)
+                // and the 6a44 relay: whichever relay is nearest answers.
+                || (a == 192 && b == 88 && c == 99)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {

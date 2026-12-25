@@ -18,7 +18,8 @@ axum = "0.8"
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-streamable-http-server"] }
 schemars = "1.2"
 serde.workspace = true
-serde_json.workspace = true
+# Without float_roundtrip, parsing can change a float by one bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 tracing.workspace = true
 topcoat = { version = "=0.12.1", default-features = false, features = ["tower", "view"], optional = true }

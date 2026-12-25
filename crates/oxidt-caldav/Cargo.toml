@@ -9,12 +9,13 @@ description = "CalDAV/WebDAV for apps that sync a user's own calendar — discov
 
 [dependencies]
 chrono = { workspace = true }
+chrono-tz = { version = "0.10", default-features = false }
 icalendar = { version = "0.17.13", default-features = false, features = ["parser", "chrono-tz"] }
 oxidt-egress = { path = "../oxidt-egress", features = ["client", "tokio"] }
 reqwest = { version = "0.13.1", default-features = false, features = [
     "rustls",
 ] }
-roxmltree = "0.21"
+roxmltree = "0.21.3"
 secrecy = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["time"] }

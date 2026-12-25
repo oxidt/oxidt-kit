@@ -15,7 +15,7 @@ are tagged `oxidt-*-v*`.
 | [`oxidt-agent-core`](crates/oxidt-agent-core) | framework-independent capability, principal and approval-policy model |
 | [`oxidt-markdown-editor`](crates/oxidt-markdown-editor) | live Markdown writing field with optional Topcoat and Dioxus components |
 | [`oxidt-crypto`](crates/oxidt-crypto) | secure random, Argon2 hashing, SHA-256 lookup hashes, API-key / CSRF / invitation tokens, PKCE `S256`, AES-256-GCM at rest |
-| [`oxidt-smtp`](crates/oxidt-smtp) | Lettre-backed SMTP — pooled sync/async clients with retry and timeouts, plus a one-shot per-tenant sender |
+| [`oxidt-smtp`](crates/oxidt-smtp) | Lettre-backed SMTP — sync/async clients with retry and timeouts, plus a one-shot per-tenant sender |
 | [`oxidt-auth`](crates/oxidt-auth) | FerrisKey OIDC, custom login UI (passkey / password / email-OTP), sessions, CSRF, rate limiting, and an optional self-owned WebAuthn Relying Party |
 | [`oxidt-umami`](crates/oxidt-umami) | self-hosted Umami analytics — same-origin tracker proxy (ad-blocker bypass, forwards `X-Forwarded-For` so countries survive), client event bridge with numeric revenue props, session identify, script mount |
 | [`oxidt-s3`](crates/oxidt-s3) | S3-compatible object storage with its own SigV4 signer over the kit's reqwest stack — put/get/head/list/copy/delete, presigned GET/PUT, retry, errors by cause; no SDK |

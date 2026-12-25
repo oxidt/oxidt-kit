@@ -9,7 +9,7 @@ code. FerrisKey is the identity provider; the login screen is yours.
 
 ```toml
 [dependencies]
-oxidt-auth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-auth-v0.20.0", features = ["server"] }
+oxidt-auth = { git = "https://github.com/oxidt/oxidt-kit.git", tag = "oxidt-auth-v0.23.0", features = ["server"] }
 ```
 
 No default features. Enable `server` (Axum handlers, FerrisKey client, session
@@ -36,7 +36,7 @@ needs to know which one you run. ID validation belongs in your store impl.
 ## Wiring it up
 
 ```rust
-use oxidt_auth::{auth_router, AuthConfig, AuthState, JwksCache};
+use oxidt_auth::{auth_router, AuthConfig, AuthState, JwksCache, OtpGuard};
 use std::sync::Arc;
 
 let config = AuthConfig {
@@ -53,7 +53,7 @@ let config = AuthConfig {
 
 let state = AuthState {
     user_store: Arc::new(MyUserStore::new(db.clone())),
-    email_sender: Arc::new(MyEmailSender::new(smtp.clone())),
+    email_sender: Some(Arc::new(MyEmailSender::new(smtp.clone()))),
     jwks_cache: Arc::new(JwksCache::new(
         &config.ferriskey_url,
         config.ferriskey_issuer_url.as_deref().unwrap_or(&config.ferriskey_url),
@@ -294,7 +294,7 @@ Party, and — opt-in — a password step. It implies `passkey-rp`, so the app s
 `get_user_by_id` (the passkey-autofill path has a credential row and no email).
 
 ```toml
-auth = { package = "oxidt-auth", git = "…/oxidt-kit.git", tag = "oxidt-auth-v0.20.0", optional = true }
+auth = { package = "oxidt-auth", git = "…/oxidt-kit.git", tag = "oxidt-auth-v0.23.0", optional = true }
 
 [features]
 server = ["auth/server", "auth/local-login", ...]
@@ -302,7 +302,7 @@ web    = ["auth/web", ...]
 ```
 
 ```rust
-use oxidt_auth::{local_auth_router, AuthConfig, AuthState};
+use auth::{local_auth_router, AuthConfig, AuthState, OtpGuard};
 
 let config = AuthConfig {
     login_page_url: "/login".into(),
@@ -311,11 +311,14 @@ let config = AuthConfig {
     allowed_registration_emails: admin_emails,   // see below
     ..Default::default()
 };
-let state = AuthState::local(
+let mut state = AuthState::local(
     Arc::new(MyUserStore::new(db.clone())),
     Arc::new(MyEmailSender::new(smtp.clone())),
     Arc::new(MyPasskeyStore::new(db.clone())),
 );
+// With more than one replica only: by default each process makes its own key,
+// and a code mailed by one replica fails on every other.
+state.otp = OtpGuard::new(&otp_key);
 let app = my_router.merge(local_auth_router(config, state));
 ```
 
@@ -383,13 +386,15 @@ timing does not reveal which addresses exist.
 let admin_hash = oxidt_crypto::hash_secret(&std::env::var("ADMIN_PASSWORD")?)?;
 // in the store: `email` arrives trimmed and lowercased
 async fn verify_password(&self, email: &str, password: &str) -> AuthResult<bool> {
-    Ok(email == self.admin_email && oxidt_crypto::verify_secret(&self.admin_hash, password))
+    // verify first: `&&` the other way round answers faster for other addresses
+    Ok(oxidt_crypto::verify_secret(&self.admin_hash, password) && email == self.admin_email)
 }
 ```
 
 A `true` is authorization by itself — the operator configured that credential —
-so the address is admitted **whatever the registration policy says**, and the
-account is created on first login through the same path a verified OTP uses.
+so the address is admitted **whatever the registration policy says** (the start
+response offers the step even where registration is closed), and the account is
+created on first login through the same path a verified OTP uses.
 The start-session response reports `password` (the flag) and `otp` (whether the
 emailed-code branch exists at all). Both are global, never per-address, so
 neither can be used to enumerate which addresses have a password. While
@@ -529,9 +534,19 @@ the counter written back before the lock is released. Without that, parallel
 requests carrying one cookie each read the same count and the cap is met once
 per burst, not per request. The lock is in-process, so N replicas serving the
 same cookie at once can overshoot by at most N passes — a bound set by your
-deployment, not by the attacker. The local password step is also capped per
-account (10 failures per 15 minutes, in-process, so N replicas allow N×),
-so a client discarding its cookie gets no fresh guesses.
+deployment, not by the attacker. The five password attempts of a session count
+for 15 minutes, its five emailed codes until an hour after the last one. The
+local password step is also capped per account (10 failures
+per 15 minutes, in-process, so N replicas allow N×), so a client discarding its
+cookie gets no fresh guesses; the FerrisKey password step leaves that to
+FerrisKey. Emailed codes are capped per address on both flows: 10 sent and 10
+wrong ones per hour and replica. The price is that a stranger can use up an
+address's codes for that hour.
+
+**Make the credential id unique in your `AuthPasskeyStore`.** Enrollment refuses
+an id that is already registered, but only the store can settle two
+enrollments at the same moment. Attestations are not verified, so a client can
+claim any id, and an account's ids are no secret.
 
 **An identity-provider login never takes over an existing account by email
 unless `AuthConfig::link_accounts_by_email` is on.** Off (the default), a new
@@ -541,6 +556,13 @@ account. Turn it on only while moving users to a new identity provider. Even
 then the IdP must mark the email `email_verified`: an unverified match is
 refused rather than migrated or duplicated. Email-OTP logins count as verified
 by construction.
+
+**Store email addresses in lowercase.** New accounts arrive that way, but older
+releases stored an identity provider's address as it was spelled. The crate
+looks for the exact spelling, then for the lowercase one, so `Ann@example.com`
+in your store is not found by a login as `ann@example.com`, which can then
+create a second account. Lowercase the old rows (settle duplicates first), or
+compare case-insensitively in `get_user_by_email`, exact match first.
 
 **`trust_proxy_headers` defaults to `false`.** Only turn it on behind a reverse
 proxy you control; otherwise a client can spoof `X-Forwarded-For` and get a

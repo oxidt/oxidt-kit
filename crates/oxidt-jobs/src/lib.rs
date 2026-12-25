@@ -227,13 +227,16 @@ pub trait Handler: Clone + Send + Sync + 'static {
         ATTEMPT_TIMEOUT
     }
     /// Insert recurring jobs, deduplicated by a time-bucketed `dedupe_key` so
-    /// replicas racing here enqueue once. Called by the first worker each poll.
+    /// replicas racing here enqueue once. Called two seconds after the previous
+    /// call returned, also while attempts run, so a long job cannot make a bucket
+    /// pass unscheduled. A bucket shorter than that gap can still pass.
     fn schedule(&self) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 /// Start `workers` loops (0 makes a web-only node that only enqueues). Start
 /// only in main, not router assembly: HTTP tests must not start workers. Send
-/// `true` on the returned sender to stop, then await the handle.
+/// `true` on the returned sender to stop, then await the handle. Keep the
+/// sender: dropping it stops each worker the next time it finds no due job.
 pub fn spawn<H: Handler>(
     handler: H,
     workers: usize,
@@ -242,9 +245,12 @@ pub fn spawn<H: Handler>(
     tokio::task::JoinHandle<()>,
 ) {
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let loops: Vec<_> = (0..workers)
-        .map(|i| tokio::spawn(work(handler.clone(), stopping.clone(), i == 0)))
+    let mut loops: Vec<_> = (0..workers)
+        .map(|_| tokio::spawn(work(handler.clone(), stopping.clone())))
         .collect();
+    if workers > 0 {
+        loops.push(tokio::spawn(schedule(handler, stopping)));
+    }
     let handle = tokio::spawn(async move {
         for worker in loops {
             let _ = worker.await;
@@ -253,22 +259,26 @@ pub fn spawn<H: Handler>(
     (stop, handle)
 }
 
-/// One worker loop; only the first also schedules recurring work.
-async fn work<H: Handler>(
-    handler: H,
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-    schedules: bool,
-) {
+/// Schedule recurring work, apart from the workers: an attempt may run for hours.
+async fn schedule<H: Handler>(handler: H, mut stopping: tokio::sync::watch::Receiver<bool>) {
+    while !*stopping.borrow() {
+        match AssertUnwindSafe(async { handler.schedule().await })
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "Job scheduler failed"),
+            Err(_) => tracing::error!("Job scheduler panicked"),
+        }
+        tokio::select! { _ = stopping.changed() => break, _ = tokio::time::sleep(IDLE_POLL) => {} }
+    }
+}
+
+/// One worker loop.
+async fn work<H: Handler>(handler: H, mut stopping: tokio::sync::watch::Receiver<bool>) {
     loop {
         if *stopping.borrow() {
             break;
-        }
-        if schedules {
-            match AssertUnwindSafe(handler.schedule()).catch_unwind().await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::error!(%error, "Job scheduler failed"),
-                Err(_) => tracing::error!("Job scheduler panicked"),
-            }
         }
         match claim(handler.pool()).await {
             Ok(Some(job)) => {
@@ -337,10 +347,12 @@ async fn attempt<H: Handler>(
     job: &Job,
     renew_every: Duration,
 ) -> Option<Result<(), JobFailure>> {
-    let run = tokio::time::timeout(
-        handler.attempt_timeout(job),
-        AssertUnwindSafe(handler.execute(job)).catch_unwind(),
-    );
+    // Both handler calls run inside the guarded future: either can panic before
+    // there is a future of its own to poll.
+    let run = AssertUnwindSafe(async {
+        tokio::time::timeout(handler.attempt_timeout(job), handler.execute(job)).await
+    })
+    .catch_unwind();
     let keep_lease = async {
         let mut give_up_at = Instant::now() + renew_every * 2;
         loop {
@@ -361,8 +373,8 @@ async fn attempt<H: Handler>(
     tokio::select! {
         outcome = run => Some(match outcome {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(JobFailure::Safe("Job panicked")),
-            Err(_) => Err(JobFailure::Safe("Job timed out")),
+            Ok(Err(_)) => Err(JobFailure::Safe("Job timed out")),
+            Err(_) => Err(JobFailure::Safe("Job panicked")),
         }),
         () = keep_lease => {
             tracing::warn!(job_id=%job.id, "Job lease lost, dropping attempt");
@@ -497,6 +509,14 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn payload_floats_are_claimed_exactly_as_queued(pool: PgPool) {
+        setup(&pool).await;
+        let payload = serde_json::json!({ "amount": 984.5957688546605 });
+        add_scripted(&pool, "pay", 0, payload.clone()).await;
+        assert_eq!(claim(&pool).await.unwrap().unwrap().payload, payload);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn higher_priority_runs_first_among_due_jobs(pool: PgPool) {
         setup(&pool).await;
         add(&pool, 0, Utc::now() - chrono::Duration::minutes(5), None).await;
@@ -598,11 +618,11 @@ mod tests {
             .unwrap();
     }
 
-    /// Does what the payload says, and optionally panics while scheduling.
+    /// Does what the payload says, and panics the first time it schedules.
     #[derive(Clone)]
     struct Scripted {
         pool: PgPool,
-        panic_in_schedule: bool,
+        schedules: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Handler for Scripted {
         fn pool(&self) -> &PgPool {
@@ -621,14 +641,17 @@ mod tests {
                 .map_or(ATTEMPT_TIMEOUT, Duration::from_millis)
         }
         async fn schedule(&self) -> Result<(), sqlx::Error> {
-            assert!(!self.panic_in_schedule, "told to panic");
+            let earlier = self
+                .schedules
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(earlier > 0, "told to panic");
             Ok(())
         }
     }
     fn scripted(pool: &PgPool) -> Scripted {
         Scripted {
             pool: pool.clone(),
-            panic_in_schedule: false,
+            schedules: std::sync::Arc::default(),
         }
     }
     async fn add_scripted(pool: &PgPool, kind: &str, priority: i32, payload: serde_json::Value) {
@@ -643,10 +666,8 @@ mod tests {
         setup(&pool).await;
         add_scripted(&pool, "boom", 10, serde_json::json!({ "do": "panic" })).await;
         add_scripted(&pool, "next", 0, serde_json::json!({})).await;
-        let handler = Scripted {
-            panic_in_schedule: true,
-            ..scripted(&pool)
-        };
+        let handler = scripted(&pool);
+        let schedules = std::sync::Arc::clone(&handler.schedules);
         let (stop, handle) = spawn(handler, 1);
         let summary = || async {
             sqlx::query_as::<_, (String, String, Option<String>)>(
@@ -658,7 +679,7 @@ mod tests {
         };
         let mut rows = summary().await;
         for _ in 0..50 {
-            if rows[1].1 == "completed" {
+            if rows[1].1 == "completed" && schedules.load(std::sync::atomic::Ordering::SeqCst) > 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -671,11 +692,78 @@ mod tests {
                 ("next".into(), "completed".into(), None)
             ]
         );
+        assert!(schedules.load(std::sync::atomic::Ordering::SeqCst) > 1);
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Panics before its future is ever polled: in `attempt_timeout`, or in
+    /// the synchronous part of an `execute` that is not an `async fn`.
+    #[derive(Clone)]
+    struct Unpolled(PgPool);
+    impl Handler for Unpolled {
+        fn pool(&self) -> &PgPool {
+            &self.0
+        }
+        #[allow(clippy::manual_async_fn)]
+        fn execute(&self, job: &Job) -> impl Future<Output = Result<(), JobFailure>> + Send {
+            assert!(job.kind != "execute", "told to panic");
+            async { Ok(()) }
+        }
+        fn attempt_timeout(&self, job: &Job) -> Duration {
+            assert!(job.kind != "timeout", "told to panic");
+            ATTEMPT_TIMEOUT
+        }
+        async fn schedule(&self) -> Result<(), sqlx::Error> {
+            Ok(())
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn panics_before_the_first_poll_are_failed_attempts(pool: PgPool) {
+        setup(&pool).await;
+        for kind in ["execute", "timeout"] {
+            add_scripted(&pool, kind, 0, serde_json::json!({})).await;
+            let job = claim(&pool).await.unwrap().unwrap();
+            let outcome = attempt(&Unpolled(pool.clone()), &job, LEASE_RENEWAL).await;
+            assert!(matches!(
+                outcome,
+                Some(Err(JobFailure::Safe("Job panicked")))
+            ));
+        }
+    }
+
+    #[derive(Clone)]
+    struct Ticking(PgPool, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Handler for Ticking {
+        fn pool(&self) -> &PgPool {
+            &self.0
+        }
+        async fn execute(&self, _: &Job) -> Result<(), JobFailure> {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        }
+        async fn schedule(&self) -> Result<(), sqlx::Error> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_long_attempt_does_not_hold_up_the_schedule(pool: PgPool) {
+        setup(&pool).await;
+        add(&pool, 0, due(), None).await;
+        let ticks = std::sync::Arc::default();
+        let (stop, handle) = spawn(Ticking(pool.clone(), std::sync::Arc::clone(&ticks)), 1);
+        tokio::time::sleep(IDLE_POLL * 2 + Duration::from_millis(500)).await;
+        assert_eq!(status(&pool).await, "running");
+        assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        stop.send(true).unwrap();
+        handle.await.unwrap();
+        assert_eq!(status(&pool).await, "completed");
     }
 
     #[sqlx::test(migrations = false)]
@@ -734,7 +822,7 @@ mod tests {
             }
             let handler = Scripted {
                 pool: unreachable,
-                panic_in_schedule: false,
+                ..scripted(&pool)
             };
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),

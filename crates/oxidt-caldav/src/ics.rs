@@ -4,10 +4,15 @@
 //! `stamped` becomes `DTSTAMP`. It is a parameter instead of a read of the
 //! clock, so a body depends only on its inputs.
 
-use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use icalendar::{
-    Calendar, CalendarDateTime, Component, DatePerhapsTime, EventLike, Todo, TodoStatus,
+    Calendar, CalendarDateTime, Component, DatePerhapsTime, EventLike, Todo, TodoStatus, parser,
 };
+
+/// How deep components may nest. Real calendars reach three (a calendar, its
+/// timezone, a standard-time rule); the parser recurses, so a body that never
+/// stops nesting would overflow the stack and abort the process.
+const MAX_DEPTH: usize = 16;
 
 /// A point in time as calendars see it: a whole day, or an instant.
 ///
@@ -37,17 +42,38 @@ impl When {
     fn read(stored: DatePerhapsTime) -> Option<Self> {
         Some(match stored {
             DatePerhapsTime::Date(date) => When::Date(date),
-            DatePerhapsTime::DateTime(time) => {
-                When::Time(time.try_into_utc().unwrap_or(match time {
-                    CalendarDateTime::Floating(naive)
-                    | CalendarDateTime::WithTimezone {
-                        date_time: naive, ..
-                    } => naive.and_utc(),
-                    CalendarDateTime::Utc(utc) => utc,
-                }))
-            }
+            DatePerhapsTime::DateTime(time) => When::Time(match time {
+                CalendarDateTime::Utc(utc) => utc,
+                CalendarDateTime::Floating(naive) => naive.and_utc(),
+                CalendarDateTime::WithTimezone { date_time, tzid } => {
+                    zoned(date_time, &tzid).unwrap_or(date_time.and_utc())
+                }
+            }),
         })
     }
+}
+
+/// `local` in the IANA zone `tzid`, by the rules of RFC 5545 §3.3.5 where the
+/// clocks change: a time that occurs twice is the first of the two, and one
+/// that is skipped is read with the offset from before the gap.
+fn zoned(local: NaiveDateTime, tzid: &str) -> Option<DateTime<Utc>> {
+    let tz: chrono_tz::Tz = tzid.parse().ok()?;
+    if let Some(time) = tz.from_local_datetime(&local).earliest() {
+        return Some(time.to_utc());
+    }
+    let day_before = local.checked_sub_signed(Duration::days(1))?;
+    let offset = tz.offset_from_local_datetime(&day_before).earliest()?;
+    Some(local.checked_sub_offset(offset.fix())?.and_utc())
+}
+
+/// Text as iCalendar may hold it. A line break is `\n`, which the writer
+/// escapes; the `\r` of a web form's `\r\n` and other control characters are
+/// not allowed in a value (RFC 5545 §3.3.11) and would go out raw.
+fn text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n").replace(
+        |c: char| c.is_ascii_control() && !matches!(c, '\n' | '\t'),
+        "",
+    )
 }
 
 /// A calendar holding one VTODO. `priority` is iCalendar's 1 (highest) to 9
@@ -111,11 +137,11 @@ pub struct TodoBody<'a> {
 /// A calendar holding the VTODO `body` describes.
 pub fn todo_body(body: &TodoBody) -> String {
     let mut todo = Todo::new();
-    todo.uid(body.uid)
-        .summary(body.summary)
+    todo.uid(&text(body.uid))
+        .summary(&text(body.summary))
         .timestamp(body.stamped);
     if let Some(description) = body.description {
-        todo.description(description);
+        todo.description(&text(description));
     }
     if let Some(due) = body.due {
         todo.due(due);
@@ -133,7 +159,7 @@ pub fn todo_body(body: &TodoBody) -> String {
 }
 
 /// Everything [`event_body`] writes. `rrule` is written as given
-/// (`FREQ=WEEKLY;BYDAY=MO`).
+/// (`FREQ=WEEKLY;BYDAY=MO`), minus line breaks and other control characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventBody<'a> {
     pub uid: &'a str,
@@ -155,19 +181,20 @@ pub fn event_body(body: &EventBody) -> String {
     });
     let mut event = icalendar::Event::new();
     event
-        .uid(body.uid)
-        .summary(body.summary)
+        .uid(&text(body.uid))
+        .summary(&text(body.summary))
         .timestamp(body.stamped)
         .starts(body.start)
         .ends(end);
     if let Some(description) = body.description {
-        event.description(description);
+        event.description(&text(description));
     }
     if let Some(location) = body.location {
-        event.location(location);
+        event.location(&text(location));
     }
     if let Some(rrule) = body.rrule {
-        event.add_property("RRULE", rrule);
+        // Written unescaped, so a line break in it would start a property.
+        event.add_property("RRULE", rrule.replace(char::is_control, ""));
     }
     Calendar::new().push(event.done()).done().to_string()
 }
@@ -198,10 +225,89 @@ pub struct ReadEvent {
     pub rrule: Option<String>,
 }
 
+/// The calendar in `ics`, or `None` when it can't be read.
+fn parse(ics: &str) -> Option<Calendar> {
+    // One kind of line ending: the parser looks for `\r\n` first, and in a
+    // text without any it searches to the end for every single line.
+    let lines = ics.replace("\r\n", "\n").replace('\n', "\r\n");
+    let unfolded = parser::unfold(&lines);
+    if too_deep(&unfolded) {
+        return None;
+    }
+    // Not `read_calendar`: it panics while it describes an error more than
+    // 65535 characters into a line.
+    let components = parser::read_calendar_simple(&unfolded).ok()?;
+    Some(Calendar::from(components))
+}
+
+/// Whether components in the unfolded `ics` nest past [`MAX_DEPTH`], or could
+/// without it showing: a line the parser would read differently from this
+/// count is refused too. An `END` that doesn't close the innermost component
+/// is not counted as closing one.
+fn too_deep(ics: &str) -> bool {
+    fn after<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+        let (start, name) = line.split_at_checked(keyword.len())?;
+        start
+            .eq_ignore_ascii_case(keyword)
+            .then_some(name.trim_end())
+    }
+    // Whatever follows a name on its line, the parser reads as more content.
+    let is_name = |name: &str| {
+        name.chars()
+            .all(|c| c.is_alphanumeric() || ".,/_-".contains(c))
+    };
+    let mut open = Vec::new();
+    for line in ics.lines() {
+        if let Some(name) = after(line, "BEGIN:") {
+            open.push(name);
+            if open.len() > MAX_DEPTH || !is_name(name) {
+                return true;
+            }
+        } else if let Some(name) = after(line, "END:") {
+            if !is_name(name) {
+                return true;
+            }
+            if open.last() == Some(&name) {
+                open.pop();
+            }
+        } else if runs_on(line) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the parameters of a property don't reach their `:` on its line. The
+/// parser then takes the next line, an `END` perhaps, for part of a parameter.
+fn runs_on(line: &str) -> bool {
+    let Some(at) = line.find([';', ':']) else {
+        return false;
+    };
+    let mut rest = &line[at..];
+    while let Some(parameter) = rest.strip_prefix(';') {
+        let Some(at) = parameter.find(['=', ';', ':']) else {
+            return true;
+        };
+        rest = &parameter[at..];
+        if let Some(value) = rest.strip_prefix('=') {
+            // Quotes count only around the whole value.
+            let end = match value.strip_prefix('"') {
+                Some(quoted) => quoted.find('"').map(|at| at + 2),
+                None => value.find([';', ':']),
+            };
+            let Some(end) = end else {
+                return true;
+            };
+            rest = &value[end..];
+        }
+    }
+    !rest.starts_with(':')
+}
+
 /// The VTODOs in an iCalendar text. Entries without a `UID` are skipped; an
 /// unreadable text yields none.
 pub fn todos(ics: &str) -> Vec<ReadTodo> {
-    let Ok(calendar) = ics.parse::<Calendar>() else {
+    let Some(calendar) = parse(ics) else {
         return Vec::new();
     };
     calendar
@@ -226,7 +332,7 @@ pub fn todos(ics: &str) -> Vec<ReadTodo> {
 /// are skipped; an unreadable text yields none. A recurring series comes back
 /// as its master and any overridden instances, each once.
 pub fn events(ics: &str) -> Vec<ReadEvent> {
-    let Ok(calendar) = ics.parse::<Calendar>() else {
+    let Some(calendar) = parse(ics) else {
         return Vec::new();
     };
     calendar
@@ -369,5 +475,169 @@ STATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         assert!(!tasks[0].completed);
 
         assert!(todos("not a calendar").is_empty());
+    }
+
+    fn start_in(tzid: &str, local: &str) -> When {
+        events(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID={tzid}:{local}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))[0]
+            .start
+    }
+
+    #[test]
+    fn times_around_a_clock_change_follow_rfc_5545() {
+        for (tzid, local, utc) in [
+            // Skipped: read with the offset from before the gap.
+            ("Europe/Berlin", "20260329T023000", "2026-03-29T01:30:00Z"),
+            (
+                "America/New_York",
+                "20260308T023000",
+                "2026-03-08T07:30:00Z",
+            ),
+            // Twice: the first, still in summer time.
+            ("Europe/Berlin", "20261025T023000", "2026-10-25T00:30:00Z"),
+            (
+                "America/New_York",
+                "20261101T013000",
+                "2026-11-01T05:30:00Z",
+            ),
+            // No such zone: taken as UTC.
+            ("Nowhere/Land", "20261025T023000", "2026-10-25T02:30:00Z"),
+        ] {
+            assert_eq!(
+                start_in(tzid, local),
+                When::Time(utc.parse().unwrap()),
+                "{local} {tzid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_web_forms_line_breaks_and_control_characters_never_go_out_raw() {
+        let ics = event_body(&EventBody {
+            uid: UID,
+            summary: "Call\rATTENDEE:mailto:x@example.com",
+            description: Some("first\r\nsecond\u{0}\tthird"),
+            start: When::Time("2026-09-18T07:00:00Z".parse().unwrap()),
+            end: None,
+            location: None,
+            rrule: Some("FREQ=DAILY\r\nATTENDEE:mailto:x@example.com"),
+            stamped: stamped(),
+        });
+        assert!(
+            ics.contains("DESCRIPTION:first\\nsecond\tthird\r\n"),
+            "{ics}"
+        );
+        assert!(
+            !ics.replace("\r\n", "").contains(['\r', '\n', '\0']),
+            "{ics}"
+        );
+        assert!(!ics.contains("\nATTENDEE"), "{ics}");
+    }
+
+    #[test]
+    fn two_uids_that_differ_in_a_non_ascii_character_stay_apart() {
+        // U+0085 is a control character to Unicode, but text to RFC 5545.
+        let ics = todo("a\u{85}b\u{7f}", "s", "", None, None, stamped());
+        assert_eq!(todos(&ics)[0].uid, "a\u{85}b");
+    }
+
+    #[test]
+    fn endless_nesting_is_unreadable_instead_of_a_stack_overflow() {
+        let nested = |begin: &str, depth: usize| {
+            let (open, close) = (begin.repeat(depth), "END:A\r\n".repeat(depth));
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261003T100000Z\r\n\
+                 {open}{close}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        for begin in ["BEGIN:A\r\n", "begin:A\r\n", "BE\r\n GIN:A\r\n"] {
+            // The same text one level apart: the limit refuses it, not its syntax.
+            assert_eq!(events(&nested(begin, MAX_DEPTH - 2)).len(), 1, "{begin:?}");
+            assert!(
+                events(&nested(begin, MAX_DEPTH - 1)).is_empty(),
+                "{begin:?}"
+            );
+            assert!(events(&nested(begin, 50_000)).is_empty(), "{begin:?}");
+        }
+        // Mixed line endings, which the depth check and the parser must read
+        // alike: here nothing nests, so the event is found.
+        for flat in ["BEGIN:A\nX:a\nEND:A\n\r\n", "BE\n\n  GIN:A\r\n"] {
+            let ics = nested("", 0).replace("END:VEVENT", &(flat.repeat(50_000) + "END:VEVENT"));
+            assert_eq!(events(&ics).len(), 1, "{flat:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_hidden_from_the_depth_check_is_unreadable() {
+        // Each reads as closed line by line, but the parser takes the `END`
+        // for part of a parameter and nests on.
+        for hidden in [
+            "BEGIN:A\r\nX;P=z\r\nEND:A\r\n",
+            "BEGIN:A\r\nX;P=\"\r\nEND:A\r\n\":v\r\n",
+            "BEGIN:A\r\nX;P=\":\r\nEND:A\r\n\":v\r\n",
+            "BEGIN:A\r\nX;P=\"\"\r\nEND:A\r\n",
+            "BEGIN:A;P=z\r\nEND:A;P=z\r\n",
+            "BEGIN:A\r\nEND:ABEGIN:A;P=z\r\nEND:A\r\n",
+        ] {
+            for ending in ["\r\n", "\n"] {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261003T100000Z\r\n\
+                     {}END:VEVENT\r\nEND:VCALENDAR\r\n",
+                    hidden.repeat(50_000)
+                )
+                .replace("\r\n", ending);
+                assert!(events(&ics).is_empty(), "{hidden:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_event_with_quoted_parameters_and_folds_is_read() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Google Inc//Google Calendar 70.9054//EN\r\n\
+BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:a@google.com\r\nDTSTART;TZID=Europe/Berlin:20260918T090000\r\n\
+ORGANIZER;CN=\"Müller; Anna: Sales, EU\":mailto:anna@example.com\r\n\
+ATTENDEE;CUTYPE=INDIVIDUAL;CN=\"Bob; B\r\n .\";X-EMPTY=\"\";X-NONE=;ROLE=REQ-PARTICIPANT;\r\n RSVP=TRUE:mailto:bob@example.com\r\n\
+X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=5\" Bar:geo:52.5,13.4\r\n\
+X-NO-VALUE\r\n\
+SUMMARY:Review; \"Q3: numbers\r\n\
+DESCRIPTION:a \"stray quote; and a=\"b\\nBEGIN:VEVENT;x=\"y\r\n\
+\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mixed = ics.replacen("\r\n", "\n", 9);
+        for ics in [ics.to_string(), ics.replace("\r\n", "\n"), mixed] {
+            let found = events(&ics);
+            assert_eq!(found.len(), 1, "{ics}");
+            assert_eq!(found[0].summary, "Review; \"Q3: numbers");
+            assert_eq!(
+                found[0].start,
+                When::Time("2026-09-18T07:00:00Z".parse().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn a_calendar_cut_off_in_a_long_line_is_unreadable_instead_of_a_panic() {
+        let ics = format!("BEGIN:VCALENDAR\r\nX:{}", "a".repeat(70_000));
+        assert!(events(&ics).is_empty());
+        assert!(todos(&ics).is_empty());
+    }
+
+    #[test]
+    fn a_long_calendar_with_bare_line_feeds_is_read_in_linear_time() {
+        // What an XML parser leaves of `\r\n`. Minutes, when every line
+        // searches the rest of the text.
+        let ics = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nDTSTART:20261003T100000Z\n{}\
+             END:VEVENT\nEND:VCALENDAR\n",
+            "X-A:b\n".repeat(100_000)
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(events(&ics).len(), 1);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

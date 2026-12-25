@@ -23,7 +23,10 @@ impl PolarClient {
     pub fn new(config: PolarConfig) -> Self {
         Self {
             config,
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("the HTTP client builds with static settings"),
         }
     }
 
@@ -152,7 +155,11 @@ impl PolarClient {
     pub async fn delete_customer(&self, customer_id: &str) -> PolarResult<()> {
         let resp = self
             .http_client
-            .delete(format!("{}/customers/{}", self.config.api_url, customer_id))
+            .delete(format!(
+                "{}/customers/{}",
+                self.config.api_url,
+                path_id(customer_id)?
+            ))
             .bearer_auth(&self.config.access_token)
             .send()
             .await?;
@@ -287,20 +294,14 @@ impl PolarClient {
         customer_email: &str,
         user_id: &str,
     ) -> PolarResult<PolarCheckoutSession> {
-        // Look up existing customer to pass customer_id and check trial eligibility
-        let existing_customer = self
-            .get_customer_by_email(customer_email)
-            .await
-            .ok()
-            .flatten();
+        // Look up existing customer to pass customer_id and check trial eligibility.
+        // A failed lookup says nothing about past trials, so it ends the checkout.
+        let existing_customer = self.get_customer_by_email(customer_email).await?;
 
         let (customer_id, customer_email_opt, allow_trial) = match existing_customer {
             Some(customer) => {
                 // Check if customer has any subscription history (meaning they've used trial)
-                let has_subscriptions = self
-                    .customer_has_subscriptions(&customer.id)
-                    .await
-                    .unwrap_or(false);
+                let has_subscriptions = self.customer_has_subscriptions(&customer.id).await?;
 
                 tracing::info!(
                     "Found existing Polar customer {} for checkout, has_subscriptions={}, allow_trial={}",
@@ -320,7 +321,7 @@ impl PolarClient {
         };
 
         let request = CreateRedirectCheckoutRequest {
-            product_id: product_id.to_string(),
+            products: vec![product_id.to_string()],
             customer_id,
             customer_email: customer_email_opt,
             metadata: CheckoutMetadata {
@@ -417,7 +418,8 @@ impl PolarClient {
             .http_client
             .get(format!(
                 "{}/orders/{}/invoice",
-                self.config.api_url, order_id
+                self.config.api_url,
+                path_id(order_id)?
             ))
             .bearer_auth(&self.config.access_token)
             .send()
@@ -493,10 +495,23 @@ impl PolarClient {
     }
 }
 
+/// An ID that goes into a URL path, where `/`, `?` or `..` would reach another
+/// endpoint.
+fn path_id(id: &str) -> PolarResult<&str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PolarError::Validation("Invalid Polar ID".into()));
+    }
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{bearer_token, method, path, query_param};
+    use wiremock::matchers::{bearer_token, body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_config(api_url: &str) -> PolarConfig {
@@ -506,6 +521,68 @@ mod tests {
             base_url: "http://localhost:8080".to_string(),
             solo_monthly_product_id: "prod_solo_monthly".to_string(),
             solo_yearly_product_id: "prod_solo_yearly".to_string(),
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_access_token() {
+        let client = PolarClient::new(test_config("http://unused"));
+        assert!(!format!("{client:?}").contains("test_polar_token"));
+        assert!(!format!("{:?}", test_config("http://unused")).contains("test_polar_token"));
+    }
+
+    /// Otherwise a returning subscriber gets a second trial.
+    #[tokio::test]
+    async fn a_failed_history_lookup_starts_no_checkout() {
+        for failing in ["/customers/", "/subscriptions/"] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(failing))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&mock_server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/customers/"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "items": [{"id": "cust_1", "email": "a@example.com"}]
+                })))
+                .mount(&mock_server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+
+            let result = PolarClient::new(test_config(&mock_server.uri()))
+                .create_redirect_checkout_session("prod_a", "a@example.com", "user_1")
+                .await;
+            assert!(matches!(result, Err(PolarError::Api { status: 500, .. })));
+        }
+    }
+
+    /// An ID must not reach another endpoint, such as revoking a subscription.
+    #[tokio::test]
+    async fn path_ids_are_validated() {
+        let mock_server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"url": "https://x"})),
+            )
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let client = PolarClient::new(test_config(&mock_server.uri()));
+        for id in ["", "../subscriptions/sub_1", "a?b", "a%2Fb"] {
+            assert!(matches!(
+                client.delete_customer(id).await,
+                Err(PolarError::Validation(_))
+            ));
+            assert!(matches!(
+                client.get_order_invoice_url(id).await,
+                Err(PolarError::Validation(_))
+            ));
         }
     }
 
@@ -1030,6 +1107,9 @@ mod tests {
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
                 .and(bearer_token("test_polar_token"))
+                .and(body_partial_json(
+                    serde_json::json!({"products": ["prod_starter_monthly"]}),
+                ))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_123",
                     "url": "https://checkout.polar.sh/checkout_123",
@@ -1086,9 +1166,10 @@ mod tests {
                 .mount(&mock_server)
                 .await;
 
-            // Mock checkout creation (should have allow_trial: true)
+            // Mock checkout creation (allow_trial: true)
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
+                .and(body_partial_json(serde_json::json!({"allow_trial": true})))
                 .and(bearer_token("test_polar_token"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_new",
@@ -1148,9 +1229,10 @@ mod tests {
                 .mount(&mock_server)
                 .await;
 
-            // Mock checkout creation (should have allow_trial: false)
+            // Mock checkout creation (allow_trial: false)
             Mock::given(method("POST"))
                 .and(path("/checkouts/"))
+                .and(body_partial_json(serde_json::json!({"allow_trial": false})))
                 .and(bearer_token("test_polar_token"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "id": "checkout_456",

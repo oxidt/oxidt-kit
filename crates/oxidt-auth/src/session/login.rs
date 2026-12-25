@@ -10,6 +10,9 @@ pub const LOGGED_IN_USER_SESSION_KEY: &str = "logged_in_data";
 pub(crate) const SSO_SID_SESSION_KEY: &str = "oxidt_auth.sso_sid";
 
 /// Helper function to log the user in by setting the session data.
+///
+/// It does not rotate the session id. Call `session.cycle_id()` first, or a
+/// session id planted in the browser before the login is signed in with it.
 pub async fn login(session: &tower_sessions::Session, data: &LoggedInData) -> AuthResult<()> {
     login_with_pending_terms(session, data, None).await
 }

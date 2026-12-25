@@ -31,7 +31,7 @@ use crate::handlers::otp::{
     CUSTOM_OTP_ATTEMPTS_KEY, CUSTOM_OTP_CODE_KEY, CUSTOM_OTP_EMAIL_KEY, CUSTOM_OTP_EXPIRES_AT_KEY,
     CUSTOM_OTP_LAST_SENT_AT_KEY, CUSTOM_OTP_PURPOSE_KEY, CUSTOM_OTP_RESEND_COUNT_KEY,
     MAX_RESEND_COUNT, RESEND_COOLDOWN_SECONDS, captcha_cfg, clear_otp_state, generate_and_send_otp,
-    lock_session, persist_now, verify_captcha_token, verify_otp_guarded,
+    lock_session, persist_now, resend_count, verify_captcha_token, verify_otp_guarded,
 };
 use crate::handlers::shared;
 use crate::handlers::shared::registration_allowed;
@@ -55,6 +55,13 @@ const DEFERRED_NEW_USER_KEY: &str = "ferriskey.deferred_new_user";
 // whichever is live.
 pub(super) const PASSWORD_ATTEMPTS_KEY: &str = "password.attempts";
 pub(super) const MAX_PASSWORD_ATTEMPTS: u32 = 5;
+/// When the first of those attempts was made (unix seconds). They count for
+/// [`PASSWORD_ATTEMPTS_WINDOW_SECONDS`]: the session outlives that by weeks,
+/// and nothing else gives a person back the attempts their typos used up.
+const PASSWORD_ATTEMPTS_SINCE_KEY: &str = "password.attempts_since";
+const PASSWORD_ATTEMPTS_WINDOW_SECONDS: i64 = 15 * 60;
+pub(super) const TOO_MANY_PASSWORD_ATTEMPTS: &str =
+    "Too many failed password attempts for this account. Please try again later.";
 
 // ── Request / Response types ────────────────────────────────────────
 
@@ -179,6 +186,35 @@ async fn service_token(fk: &FkConfig<'_>) -> AuthResult<String> {
 pub(super) async fn reset_pending_login_state(session: &tower_sessions::Session) {
     clear_otp_state(session).await;
     let _ = session.remove::<bool>(DEFERRED_NEW_USER_KEY).await;
+}
+
+/// Count a password attempt before it is made, under the session lock, so
+/// parallel submissions each consume a slot instead of all reading the same
+/// count. `false` when this session has none left in the current window.
+pub(super) async fn reserve_password_attempt(
+    session: &tower_sessions::Session,
+) -> AuthResult<bool> {
+    let _guard = lock_session(session).await;
+    let now = chrono::Utc::now().timestamp();
+    let running = session
+        .get::<i64>(PASSWORD_ATTEMPTS_SINCE_KEY)
+        .await?
+        .is_some_and(|since| now - since < PASSWORD_ATTEMPTS_WINDOW_SECONDS);
+    let attempts = if running {
+        session
+            .get::<u32>(PASSWORD_ATTEMPTS_KEY)
+            .await?
+            .unwrap_or(0)
+    } else {
+        session.insert(PASSWORD_ATTEMPTS_SINCE_KEY, now).await?;
+        0
+    };
+    if attempts >= MAX_PASSWORD_ATTEMPTS {
+        return Ok(false);
+    }
+    session.insert(PASSWORD_ATTEMPTS_KEY, attempts + 1).await?;
+    persist_now(session).await?;
+    Ok(true)
 }
 
 // ── Flow plumbing ────────────────────────────────────────────────────
@@ -560,28 +596,15 @@ pub async fn verify_password_handler(
         return Err(AuthError::BadRequest("Password is required".to_string()));
     }
 
-    // The attempt is counted before it is made, under the session lock, so
-    // parallel submissions each consume a slot instead of all reading the same
-    // count. A non-failed outcome below hands the slot back.
-    {
-        let _guard = lock_session(&session).await;
-        let attempts = session
-            .get::<u32>(PASSWORD_ATTEMPTS_KEY)
-            .await?
-            .unwrap_or(0);
-        if attempts >= MAX_PASSWORD_ATTEMPTS {
-            return Ok(Json(VerifyResponse {
-                success: false,
-                redirect_url: None,
-                needs_tos_acceptance: None,
-                error: Some(
-                    "Too many failed password attempts. Please start a new login.".to_string(),
-                ),
-                retry_after_seconds: None,
-            }));
-        }
-        session.insert(PASSWORD_ATTEMPTS_KEY, attempts + 1).await?;
-        persist_now(&session).await?;
+    // A non-failed outcome below hands the slot back.
+    if !reserve_password_attempt(&session).await? {
+        return Ok(Json(VerifyResponse {
+            success: false,
+            redirect_url: None,
+            needs_tos_acceptance: None,
+            error: Some(TOO_MANY_PASSWORD_ATTEMPTS.to_string()),
+            retry_after_seconds: None,
+        }));
     }
 
     let flow = load_flow(&session).await?;
@@ -844,10 +867,7 @@ pub async fn resend_otp_handler(
         ));
     }
 
-    let resend_count = session
-        .get::<u32>(CUSTOM_OTP_RESEND_COUNT_KEY)
-        .await?
-        .unwrap_or(0);
+    let resend_count = resend_count(&session).await?;
     if resend_count >= MAX_RESEND_COUNT {
         warn!(email = %email, "OTP resend limit reached ({}/{})", resend_count, MAX_RESEND_COUNT);
         return Ok(Json(VerifyResponse {
@@ -1075,7 +1095,7 @@ pub async fn accept_tos_handler(
     let redirect_url = session
         .remove::<String>(crate::session::TOS_PENDING_REDIRECT_KEY)
         .await?
-        .unwrap_or_else(|| "/dashboard".to_string());
+        .unwrap_or_else(|| auth_config.default_post_login_url.clone());
 
     // Without the target: it can be an invitation link, whose path is a secret.
     info!("TOS v{} accepted by user {}", tos_version, user_data.id);
@@ -1087,4 +1107,79 @@ pub async fn accept_tos_handler(
         error: None,
         retry_after_seconds: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::shared::tests::{OneUserStore, state, victim};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn resend_works_again_an_hour_after_the_last_code() {
+        let session =
+            tower_sessions::Session::new(None, Arc::<tower_sessions::MemoryStore>::default(), None);
+        let state = state(Arc::default());
+        generate_and_send_otp(&state, &session, "me@example.com", "login")
+            .await
+            .unwrap();
+        session
+            .insert(LOGIN_EMAIL_KEY, "me@example.com")
+            .await
+            .unwrap();
+        session
+            .insert(CUSTOM_OTP_RESEND_COUNT_KEY, MAX_RESEND_COUNT)
+            .await
+            .unwrap();
+        for (minutes, sends) in [(59, false), (60, true)] {
+            let last = chrono::Utc::now().timestamp() - minutes * 60;
+            session
+                .insert(CUSTOM_OTP_LAST_SENT_AT_KEY, last)
+                .await
+                .unwrap();
+            let resp = resend_otp_handler(Extension(state.clone()), session.clone())
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(resp.success, sends, "{minutes} minutes");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_terms_twice_lands_on_the_apps_own_page() {
+        let store = Arc::new(OneUserStore::default());
+        let config = AuthConfig {
+            tos_version: Some("v1".to_string()),
+            default_post_login_url: "/app".to_string(),
+            ..Default::default()
+        };
+        let session =
+            tower_sessions::Session::new(None, Arc::<tower_sessions::MemoryStore>::default(), None);
+        let user = victim();
+        let data = LoggedInData {
+            id: user.id,
+            sub: user.sub,
+            email: user.email,
+            username: "victim".to_string(),
+            avatar_url: None,
+            id_token: String::new(),
+        };
+        crate::session::login_with_pending_terms(&session, &data, Some("/invite/1"))
+            .await
+            .unwrap();
+
+        for expected in ["/invite/1", "/app"] {
+            let user_session = crate::UserSession::from_session(&session).await.unwrap();
+            let resp = accept_tos_handler(
+                Extension(state(store.clone())),
+                Extension(config.clone()),
+                user_session,
+                session.clone(),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(resp.redirect_url.as_deref(), Some(expected));
+        }
+    }
 }

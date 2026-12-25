@@ -1,5 +1,5 @@
-//! The three XML shapes this crate reads (`Error`, `ListBucketResult`,
-//! `DeleteResult`) and the one it writes (`Delete`).
+//! The four XML shapes this crate reads (`Error`, `ListBucketResult`,
+//! `DeleteResult`, `CopyObjectResult`) and the one it writes (`Delete`).
 
 use roxmltree::{Document, Node};
 
@@ -66,6 +66,11 @@ pub(crate) fn parse_list(body: &str) -> Result<ListPage> {
     let next = child_text(root, "NextContinuationToken")
         .filter(|_| truncated)
         .map(str::to_string);
+    if truncated && next.is_none() {
+        return Err(Error::Xml(
+            "truncated listing without NextContinuationToken".into(),
+        ));
+    }
     Ok(ListPage { objects, next })
 }
 
@@ -82,6 +87,9 @@ pub(crate) fn delete_request(keys: &[String]) -> String {
                 '>' => xml.push_str("&gt;"),
                 '"' => xml.push_str("&quot;"),
                 '\'' => xml.push_str("&apos;"),
+                // A parser reads a literal CR as LF: another key.
+                '\r' => xml.push_str("&#13;"),
+                '\n' => xml.push_str("&#10;"),
                 c => xml.push(c),
             }
         }
@@ -91,20 +99,57 @@ pub(crate) fn delete_request(keys: &[String]) -> String {
     xml
 }
 
+/// Whether a copy's 200 means success. A copy that fails after that header is
+/// sent comes back as an `<Error>`, and anything but a result is no proof that
+/// the object is there.
+pub(crate) fn check_copy(body: &str) -> Result<()> {
+    // Whitespace may come first: it keeps the connection of a long copy open.
+    let body = body.trim_start();
+    if let (Some(code), message) = parse_error(body) {
+        return Err(Error::Status {
+            status: 200,
+            code: Some(code),
+            message: message.unwrap_or_default(),
+        });
+    }
+    let doc = Document::parse(body).map_err(|e| Error::Xml(e.to_string()))?;
+    match doc.root_element().tag_name().name() {
+        "CopyObjectResult" => Ok(()),
+        name => Err(Error::Xml(format!("expected CopyObjectResult, got {name}"))),
+    }
+}
+
 /// `(key, code)` for every `<Error>` in a `DeleteResult`. In quiet mode that
-/// is the whole body.
-pub(crate) fn delete_errors(body: &str) -> Vec<(String, String)> {
-    let Ok(doc) = Document::parse(body) else {
-        return Vec::new();
-    };
-    elements(doc.root_element(), "Error")
+/// is the whole body. A 200 can also carry a bare `<Error>`: nothing is known
+/// to be deleted then.
+pub(crate) fn delete_errors(body: &str) -> Result<Vec<(String, String)>> {
+    let body = body.trim_start();
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let (Some(code), message) = parse_error(body) {
+        return Err(Error::Status {
+            status: 200,
+            code: Some(code),
+            message: message.unwrap_or_default(),
+        });
+    }
+    let doc = Document::parse(body).map_err(|e| Error::Xml(e.to_string()))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "DeleteResult" {
+        return Err(Error::Xml(format!(
+            "expected DeleteResult, got {}",
+            root.tag_name().name()
+        )));
+    }
+    Ok(elements(root, "Error")
         .map(|e| {
             (
                 child_text(e, "Key").unwrap_or_default().to_string(),
                 child_text(e, "Code").unwrap_or_default().to_string(),
             )
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -173,14 +218,16 @@ mod tests {
 
     #[test]
     fn delete_result_errors() {
+        let spaced = "\n<?xml version=\"1.0\"?><DeleteResult/>";
+        assert!(delete_errors(spaced).unwrap().is_empty());
         let body = r#"<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
 <Error><Key>locked.png</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>
 </DeleteResult>"#;
         assert_eq!(
-            delete_errors(body),
+            delete_errors(body).unwrap(),
             vec![("locked.png".to_string(), "AccessDenied".to_string())]
         );
-        assert!(delete_errors("<DeleteResult/>").is_empty());
-        assert!(delete_errors("").is_empty());
+        assert!(delete_errors("<DeleteResult/>").unwrap().is_empty());
+        assert!(delete_errors("").unwrap().is_empty());
     }
 }

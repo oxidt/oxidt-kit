@@ -58,7 +58,8 @@ pub enum ToolGate {
 }
 
 /// `held` wins over every setting: a tool the user allowed is not the tool
-/// the server offers now.
+/// the server offers now. Its definition is the whole [`Tool`](crate::Tool):
+/// without a setting, `read_only` alone decides whether it runs unasked.
 pub fn tool_gate(policy: Option<ToolPolicy>, read_only: Option<bool>, held: bool) -> ToolGate {
     if held {
         return ToolGate::Held;

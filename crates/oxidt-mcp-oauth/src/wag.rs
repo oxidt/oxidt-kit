@@ -18,7 +18,8 @@
 //! The app keeps: its [`oxidt_wag::IssuerRegistration`]s and their fetched
 //! key sets, the [`oxidt_wag::ReplayGuard`] store, and the policy for which
 //! agents of a trusted issuer get what (by `iss` + `sub`, `tenant`, or the
-//! issuer's own claims; never `nickname`).
+//! issuer's own claims; never `nickname`). An agent is `iss` + `sub`, plus
+//! `tenant` when one issuer serves many organizations (Claude Tag).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -75,8 +76,9 @@ impl std::fmt::Debug for Request {
 /// An accepted grant: what the app issues its access token for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Accepted {
-    /// The agent (`claims.iss` + `claims.sub`), its `tenant`, the issuer's
-    /// own claims, and which registration it matched.
+    /// The agent (`claims.iss` + `claims.sub`, plus `claims.tenant` when
+    /// the issuer is shared), the issuer's own claims, and which
+    /// registration it matched.
     pub grant: VerifiedGrant,
     /// The MCP server the access token is for: restrict its audience to it.
     pub resource: String,
@@ -88,7 +90,8 @@ pub struct Accepted {
 /// look first for `Refused::Grant(oxidt_wag::Error::UnknownKey { registration })`:
 /// the issuer may have rotated its keys. Refetch that registration's JWKS
 /// and call [`exchange`] once more with the same request; nothing was
-/// recorded for it.
+/// recorded for it. Anyone can cause this error (it comes before the
+/// signature check), so refetch at most every few seconds per issuer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     #[error(transparent)]
@@ -121,7 +124,11 @@ impl From<Refused> for OAuthError {
 ///   only those). Then [`Scopes::validate_scope`]; a refusal is
 ///   `invalid_scope`.
 /// - The grant itself is [`oxidt_wag::verify`]; its refusals are
-///   `invalid_grant`.
+///   `invalid_grant`. Its `jti` is recorded in `replay` only once the
+///   whole request is accepted, so a refused `scope` leaves the assertion
+///   usable for a corrected retry.
+/// - An empty `resource` or `scope` counts as absent (RFC 6749 §3.1); an
+///   empty `grant_type` is `invalid_request`.
 pub async fn exchange(
     req: &Request,
     resources: &[&str],
@@ -130,13 +137,18 @@ pub async fn exchange(
     opts: &VerifyOptions,
     replay: &impl ReplayGuard,
 ) -> Result<Accepted, Refused> {
+    if req.grant_type.is_empty() {
+        return Err(OAuthError::invalid_request("grant_type is required").into());
+    }
     if req.grant_type != GRANT_TYPE_JWT_BEARER {
         return Err(OAuthError::unsupported_grant_type("grant_type is not supported").into());
     }
     if req.assertion.is_empty() {
         return Err(OAuthError::invalid_request("assertion is required").into());
     }
-    let resource = match (req.resource.as_deref(), resources) {
+    let asked_scope = req.scope.as_deref().filter(|s| !s.is_empty());
+    let asked_resource = req.resource.as_deref().filter(|r| !r.is_empty());
+    let resource = match (asked_resource, resources) {
         (Some(asked), _) if resources.contains(&asked) => asked,
         (None, [only]) => only,
         (None, _) => {
@@ -144,10 +156,10 @@ pub async fn exchange(
         }
         (Some(_), _) => return Err(OAuthError::invalid_target("unknown resource").into()),
     };
-    let grant = oxidt_wag::verify(&req.assertion, registrations, opts, replay).await?;
+    let grant = oxidt_wag::verify(&req.assertion, registrations, opts, &RecordLater).await?;
     let asserted = grant.claims.scope.as_deref();
-    let requested = req.scope.as_deref().or(asserted);
-    if let (Some(asked), Some(asserted)) = (req.scope.as_deref(), asserted)
+    let requested = asked_scope.or(asserted);
+    if let (Some(asked), Some(asserted)) = (asked_scope, asserted)
         && let Some(extra) = asked
             .split_whitespace()
             .find(|s| !asserted.split_whitespace().any(|a| a == *s))
@@ -159,11 +171,35 @@ pub async fn exchange(
     let scope = scopes
         .validate_scope(&requested.map_or_else(|| scopes.default_scope(), str::to_owned))
         .map_err(|e| OAuthError::invalid_scope(e.to_string()))?;
+    // `verify` records last, so this is the record it would have made.
+    let claims = &grant.claims;
+    let keep_until = claims.exp.saturating_add(opts.leeway);
+    if !replay
+        .check_and_store(&claims.iss, &claims.jti, keep_until)
+        .await?
+    {
+        return Err(oxidt_wag::Error::Replayed.into());
+    }
     Ok(Accepted {
         grant,
         resource: resource.to_owned(),
         scope,
     })
+}
+
+/// Lets [`oxidt_wag::verify`] pass a grant without recording it, so
+/// [`exchange`] records it only after its own checks.
+struct RecordLater;
+
+impl ReplayGuard for RecordLater {
+    fn check_and_store(
+        &self,
+        _issuer: &str,
+        _jti: &str,
+        _keep_until: i64,
+    ) -> impl Future<Output = Result<bool, oxidt_wag::Error>> + Send {
+        std::future::ready(Ok(true))
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +265,15 @@ mod tests {
         }
 
         fn run(&self, req: &Request, resources: &[&str]) -> Result<Accepted, OAuthError> {
+            self.run_with(req, resources, &MemoryReplayGuard::default())
+        }
+
+        fn run_with(
+            &self,
+            req: &Request,
+            resources: &[&str],
+            guard: &MemoryReplayGuard,
+        ) -> Result<Accepted, OAuthError> {
             let opts = VerifyOptions {
                 expected_aud: AS.into(),
                 now: NOW,
@@ -241,7 +286,7 @@ mod tests {
                 &self.scopes,
                 &self.registrations,
                 &opts,
-                &MemoryReplayGuard::default(),
+                guard,
             ))
             .map_err(OAuthError::from)
         }
@@ -336,6 +381,88 @@ mod tests {
         );
         let empty = request(String::new(), Some(MCP), None);
         assert_eq!(s.run(&empty, &[MCP]).unwrap_err().error, "invalid_request");
+        let mut no_grant_type = request(s.assertion(None), Some(MCP), None);
+        no_grant_type.grant_type.clear();
+        assert_eq!(
+            s.run(&no_grant_type, &[MCP]).unwrap_err().error,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn empty_resource_and_scope_count_as_absent() {
+        let s = setup();
+        let req = request(s.assertion(Some("mcp tickets:read")), Some(""), Some(""));
+        let accepted = s.run(&req, &[MCP]).unwrap();
+        assert_eq!(accepted.resource, MCP);
+        assert_eq!(accepted.scope, ["mcp", "tickets:read"]);
+    }
+
+    #[test]
+    fn a_refused_scope_leaves_the_grant_for_a_corrected_retry() {
+        let s = setup();
+        let guard = MemoryReplayGuard::default();
+        let assertion = s.assertion(Some("mcp"));
+        let wider = request(assertion.clone(), Some(MCP), Some("mcp tickets:read"));
+        assert_eq!(
+            s.run_with(&wider, &[MCP], &guard).unwrap_err().error,
+            "invalid_scope"
+        );
+        let fixed = request(assertion, Some(MCP), Some("mcp"));
+        assert!(s.run_with(&fixed, &[MCP], &guard).is_ok());
+        // Accepted once: now it is recorded.
+        assert_eq!(
+            s.run_with(&fixed, &[MCP], &guard).unwrap_err().error,
+            "invalid_grant"
+        );
+    }
+
+    /// Notes how long it was told to keep the record.
+    #[derive(Default)]
+    struct KeepUntil(std::sync::Mutex<Option<i64>>);
+
+    impl ReplayGuard for KeepUntil {
+        fn check_and_store(
+            &self,
+            _issuer: &str,
+            _jti: &str,
+            keep_until: i64,
+        ) -> impl Future<Output = Result<bool, oxidt_wag::Error>> + Send {
+            *self.0.lock().unwrap() = Some(keep_until);
+            std::future::ready(Ok(true))
+        }
+    }
+
+    /// A store drops the record at `keep_until`: a grant still accepted then
+    /// could be used twice.
+    #[test]
+    fn a_used_grant_is_remembered_until_it_can_no_longer_be_accepted() {
+        let s = setup();
+        let req = request(s.assertion(None), Some(MCP), None);
+        let guard = KeepUntil::default();
+        let run = |now: i64| {
+            let opts = VerifyOptions {
+                expected_aud: AS.into(),
+                now,
+                leeway: DEFAULT_LEEWAY,
+                max_lifetime: DEFAULT_MAX_LIFETIME,
+            };
+            block_on(exchange(
+                &req,
+                &[MCP],
+                &s.scopes,
+                &s.registrations,
+                &opts,
+                &guard,
+            ))
+        };
+        run(NOW).unwrap();
+        let keep_until = guard.0.lock().unwrap().unwrap();
+        assert!(run(keep_until - 1).is_ok());
+        assert_eq!(
+            run(keep_until).unwrap_err(),
+            Refused::Grant(oxidt_wag::Error::Expired)
+        );
     }
 
     #[test]

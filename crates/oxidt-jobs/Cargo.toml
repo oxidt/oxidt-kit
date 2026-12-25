@@ -21,7 +21,8 @@ tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
-serde_json = "1.0"
+# Without float_roundtrip, a payload's floats can change by one bit when claimed.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tracing = "0.1"
 oxidt-monitor = { path = "../oxidt-monitor", version = "0.1", optional = true }
 
